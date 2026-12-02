@@ -1,0 +1,819 @@
+#!/usr/bin/env bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# uproot-distro — Friendly distro manager & demo launcher powered by uProot.
+# Familiar proot-distro UX (list / install / login / run / remove / status)
+# with Android/Termux-safe unpacking and instant --ephemeral OverlayFS mode.
+
+set -euo pipefail
+
+VERSION="0.3.0"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ---------------------------------------------------------------------------
+# Colors & UI helpers (auto-disabled when non-TTY or NO_COLOR is set)
+# ---------------------------------------------------------------------------
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_RESET=$'\033[0m'
+    C_BOLD=$'\033[1m'
+    C_DIM=$'\033[2m'
+    C_RED=$'\033[31m'
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+    C_BLUE=$'\033[34m'
+    C_CYAN=$'\033[36m'
+else
+    C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN=""
+fi
+
+info()  { printf '%s[uproot-distro]%s %s\n' "${C_CYAN}${C_BOLD}" "${C_RESET}" "$*"; }
+ok()    { printf '%s[ok]%s %s\n'           "${C_GREEN}${C_BOLD}" "${C_RESET}" "$*"; }
+warn()  { printf '%s[warn]%s %s\n'         "${C_YELLOW}${C_BOLD}" "${C_RESET}" "$*" >&2; }
+die()   { printf '%s[error]%s %s\n'        "${C_RED}${C_BOLD}" "${C_RESET}" "$*" >&2; exit 1; }
+step()  { printf '%s==>%s %s\n'            "${C_BLUE}${C_BOLD}" "${C_RESET}" "$*"; }
+
+# ---------------------------------------------------------------------------
+# Environment & paths
+# ---------------------------------------------------------------------------
+is_termux() {
+    if [ -n "${TERMUX_VERSION:-}" ] || [ -n "${TERMUX__PREFIX:-}" ] || [ -n "${TERMUX_APP__PACKAGE_NAME:-}" ]; then
+        return 0
+    fi
+    if [ -n "${PREFIX:-}" ] && [ -d "${PREFIX}/var/lib" ]; then
+        case "${PREFIX}" in
+            *com.termux*|/data/data/*/files/usr*|/data/user/*/files/usr*) return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+TERMUX_EFFECTIVE_PREFIX="${PREFIX:-${TERMUX__PREFIX:-}}"
+if [ -n "${UPROOT_DISTRO_DIR:-}" ]; then
+    DATA_DIR="${UPROOT_DISTRO_DIR}"
+elif is_termux && [ -n "${TERMUX_EFFECTIVE_PREFIX}" ]; then
+    DATA_DIR="${TERMUX_EFFECTIVE_PREFIX}/var/lib/uproot-distro"
+elif is_termux && [ -n "${TERMUX_APP__DATA_DIR:-}" ]; then
+    DATA_DIR="${TERMUX_APP__DATA_DIR}/files/usr/var/lib/uproot-distro"
+else
+    DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/uproot-distro"
+fi
+
+ROOTFS_BASE="${DATA_DIR}/installed-rootfs"
+CACHE_DIR="${DATA_DIR}/dlcache"
+PROOT_DISTRO_DIRS=()
+add_pd_dir() {
+    local d="$1" canon existing
+    [ -n "$d" ] && [ -d "$d" ] || return 0
+    canon="$(CDPATH= cd -- "$d" 2>/dev/null && pwd -P)" || return 0
+    for existing in "${PROOT_DISTRO_DIRS[@]+"${PROOT_DISTRO_DIRS[@]}"}"; do
+        local ex_canon
+        ex_canon="$(CDPATH= cd -- "$existing" 2>/dev/null && pwd -P)" || continue
+        [ "$ex_canon" = "$canon" ] && return 0
+    done
+    PROOT_DISTRO_DIRS+=("$d")
+}
+add_pd_base() {
+    local b="$1"
+    [ -n "$b" ] || return 0
+    add_pd_dir "${b}/containers"
+    add_pd_dir "${b}/installed-rootfs"
+}
+
+if [ -n "${UPROOT_PROOT_DISTRO_DIR:-${PROOT_DISTRO_DIR:-}}" ]; then
+    _pd_ovr="${UPROOT_PROOT_DISTRO_DIR:-${PROOT_DISTRO_DIR:-}}"
+    add_pd_base "$_pd_ovr"
+    add_pd_dir "$_pd_ovr"
+fi
+[ -n "${TERMUX_EFFECTIVE_PREFIX}" ] && add_pd_base "${TERMUX_EFFECTIVE_PREFIX}/var/lib/proot-distro"
+[ -n "${TERMUX_APP__DATA_DIR:-}" ] && add_pd_base "${TERMUX_APP__DATA_DIR}/files/usr/var/lib/proot-distro"
+add_pd_base "${XDG_DATA_HOME:-${HOME}/.local/share}/proot-distro"
+add_pd_base "/data/data/com.termux/files/usr/var/lib/proot-distro"
+
+find_uproot_bin() {
+    if [ -n "${UPROOT_BIN:-}" ] && [ -x "${UPROOT_BIN}" ]; then
+        printf '%s\n' "${UPROOT_BIN}"
+        return 0
+    fi
+    if [ -x "${SCRIPT_DIR}/uproot" ]; then
+        printf '%s\n' "${SCRIPT_DIR}/uproot"
+        return 0
+    fi
+    if [ -x "${SCRIPT_DIR}/../uproot" ]; then
+        printf '%s\n' "$(cd "${SCRIPT_DIR}/.." && pwd)/uproot"
+        return 0
+    fi
+    if command -v uproot >/dev/null 2>&1; then
+        command -v uproot
+        return 0
+    fi
+    return 1
+}
+
+detect_arch() {
+    local m
+    m="$(uname -m)"
+    case "$m" in
+        aarch64|arm64) printf 'aarch64\n' ;;
+        x86_64|amd64)  printf 'x86_64\n'  ;;
+        armv7l|armv8l|armhf) printf 'armv7l\n' ;;
+        *) die "Unsupported CPU architecture: ${m} (supported: aarch64, x86_64, armv7l)" ;;
+    esac
+}
+
+arch_to_lxc() {
+    case "$1" in
+        aarch64) printf 'arm64\n' ;;
+        x86_64)  printf 'amd64\n' ;;
+        armv7l)  printf 'armhf\n' ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Curated Debian-family & Quick-Demo Distro Catalog
+# Format: alias | display_name | provider | spec | note
+# ---------------------------------------------------------------------------
+CATALOG=(
+    "debian|Debian 12 (Bookworm)|lxc|debian/bookworm|Stable LTS (recommended baseline)"
+    "debian-trixie|Debian 13 (Trixie)|lxc|debian/trixie|Modern Debian toolchain"
+    "ubuntu|Ubuntu 24.04 LTS (Noble)|lxc|ubuntu/noble|Standard Ubuntu LTS"
+    "ubuntu-26|Ubuntu 26.04 LTS (Resolute)|lxc|ubuntu/resolute|GLIBC 2.43 + Rust uutils showcase"
+    "kali|Kali Linux Rolling|lxc|kali/current|GLIBC 2.43 security & pentest distro"
+    "alpine|Alpine Linux 3.21|alpine|3.21|Ultra-light ~3 MB 5-second demo"
+)
+
+lookup_catalog() {
+    local target="$1"
+    local entry alias
+    for entry in "${CATALOG[@]}"; do
+        alias="${entry%%|*}"
+        if [ "$alias" = "$target" ]; then
+            printf '%s\n' "$entry"
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_proot_distro_rootfs() {
+    local alias="$1"
+    [ "${#PROOT_DISTRO_DIRS[@]}" -gt 0 ] || return 1
+    local base
+    for base in "${PROOT_DISTRO_DIRS[@]}"; do
+        if [ -d "${base}/${alias}/rootfs/etc" ] || [ -d "${base}/${alias}/rootfs/usr" ]; then
+            printf '%s\n' "${base}/${alias}/rootfs"
+            return 0
+        fi
+        if [ -d "${base}/${alias}/etc" ]; then
+            printf '%s\n' "${base}/${alias}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_rootfs_dir() {
+    local alias="$1"
+    local prefer_pd="${2:-0}"
+    if [ "$prefer_pd" -eq 1 ]; then
+        resolve_proot_distro_rootfs "$alias" && return 0
+    fi
+    if [ -d "${ROOTFS_BASE}/${alias}" ]; then
+        printf '%s\n' "${ROOTFS_BASE}/${alias}"
+        return 0
+    fi
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Help & Usage
+# ---------------------------------------------------------------------------
+print_help() {
+    cat <<EOF
+${C_BOLD}uproot-distro ${VERSION}${C_RESET} — Fast, rootless Linux distro launcher powered by ${C_CYAN}uProot${C_RESET}
+
+${C_BOLD}Usage:${C_RESET}
+  uproot-distro <command> [options]
+
+${C_BOLD}Commands:${C_RESET}
+  ${C_GREEN}list${C_RESET}                          List available & installed distros
+  ${C_GREEN}install${C_RESET} <distro> [--force]    Download & unpack a distro (Android/Termux-safe)
+  ${C_GREEN}login${C_RESET}   <distro> [opts] [-- cmd]
+                                Start an interactive shell (or command) in <distro>
+  ${C_GREEN}run${C_RESET}     <distro> [opts] -- <cmd...>
+                                Run a one-shot command inside <distro>
+  ${C_GREEN}remove${C_RESET}  <distro> [-y]         Delete an installed distro rootfs
+  ${C_GREEN}status${C_RESET}                        Show uProot binary, kernel, and storage diagnostics
+  ${C_GREEN}help${C_RESET}                          Show this help text
+
+${C_BOLD}Login / Run Options:${C_RESET}
+  --user <uid[:gid]>            Run as virtual uid[:gid] (default: root / -0)
+  --bind <src[:dst[:ro]]>       Bind host path into guest (repeatable)
+  --workdir <dir>               Initial working directory (default: /root)
+  --hostname <name>             Set guest hostname (default: <distro>)
+  --kernel <release|uts>        Spoof kernel release (-k)
+  --upper <dir>                 Writable OverlayFS upperdir over rootfs
+  --ephemeral                   Disposable OverlayFS sandbox (auto-cleaned on exit!)
+  --shared-tmp                  Bind host TMPDIR into guest /tmp
+  --isolated                    Do not bind host storage (/sdcard) automatically
+  --no-kill-on-exit             Keep background processes alive after exit
+  --from-proot-distro           Boot an existing Termux proot-distro rootfs directly
+
+${C_BOLD}Quick Start (Debian-family demo):${C_RESET}
+  uproot-distro list
+  uproot-distro install debian
+  uproot-distro login debian
+  uproot-distro login debian --ephemeral -- bash -c 'cat /etc/os-release && id'
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Safe Unpacker (handles Android SELinux hardlink denial, Termux umask 0077,
+# broken 127.0.0.53 DNS, UTF-8 C.UTF-8 locale, /etc/hosts, & policy-rc.d)
+# ---------------------------------------------------------------------------
+unpack_rootfs_safe() {
+    local archive="$1"
+    local dest="$2"
+    local alias_name="${3:-uproot}"
+    umask 0022
+    mkdir -p "$dest"
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$archive" "$dest" <<'PYEOF' || return 1
+import os, shutil, stat, sys, tarfile
+
+os.umask(0o022)
+archive, dest = sys.argv[1], sys.argv[2]
+dest_real = os.path.realpath(dest)
+deferred_links = []
+deferred_dirs = []
+
+def safe_join(base, name):
+    name = name.lstrip("/")
+    if not name or name == ".":
+        return base
+    full = os.path.normpath(os.path.join(base, name))
+    if full != base and not full.startswith(base + os.sep):
+        raise RuntimeError(f"path escapes rootfs: {name}")
+    return full
+
+with tarfile.open(archive, "r:*") as tf:
+    for m in tf.getmembers():
+        if m.isdev() or m.isfifo():
+            continue
+        target = safe_join(dest_real, m.name)
+        if target == dest_real:
+            continue
+        parent = os.path.dirname(target)
+        os.makedirs(parent, exist_ok=True)
+        if os.path.lexists(target) and not m.isdir():
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            else:
+                try:
+                    os.unlink(target)
+                except PermissionError:
+                    os.chmod(parent, 0o755)
+                    os.unlink(target)
+
+        if m.isdir():
+            os.makedirs(target, exist_ok=True)
+            deferred_dirs.append((target, m.mode & 0o7777))
+        elif m.issym():
+            os.symlink(m.linkname, target)
+        elif m.islnk():
+            deferred_links.append((safe_join(dest_real, m.linkname), target, m.mode & 0o7777))
+        elif m.isfile():
+            src = tf.extractfile(m)
+            if src is not None:
+                with src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out, 65536)
+                mode = (m.mode & 0o7777) or 0o644
+                try:
+                    os.chmod(target, mode)
+                except OSError:
+                    os.chmod(target, mode & 0o777)
+
+# Materialize hardlinks safely (Android/Termux lacks or denies os.link())
+for src_p, dst_p, mode in deferred_links:
+    if not os.path.lexists(src_p):
+        continue
+    if os.path.islink(src_p):
+        os.symlink(os.readlink(src_p), dst_p)
+    elif os.path.isfile(src_p):
+        linked = False
+        if hasattr(os, "link"):
+            try:
+                os.link(src_p, dst_p)
+                linked = True
+            except OSError:
+                pass
+        if not linked:
+            shutil.copy2(src_p, dst_p)
+            if mode:
+                try:
+                    os.chmod(dst_p, mode & 0o777)
+                except OSError:
+                    pass
+
+# Apply directory permissions deepest-first, ensuring owner rwx for rootless tools
+for dpath, dmode in sorted(deferred_dirs, key=lambda x: len(x[0]), reverse=True):
+    try:
+        os.chmod(dpath, (dmode & 0o777) | 0o700)
+    except OSError:
+        pass
+
+os.chmod(dest_real, 0o755)
+PYEOF
+    else
+        if is_termux; then
+            warn "python3 not found; falling back to tar. If hardlink unpack fails on Android, run: pkg install python"
+        else
+            warn "python3 not found; falling back to tar."
+        fi
+        tar --no-same-owner --delay-directory-restore -xf "$archive" -C "$dest" \
+            --exclude='./dev/*' --exclude='dev/*' || \
+            tar --no-same-owner -xf "$archive" -C "$dest" || return 1
+        chmod 0755 "$dest"
+    fi
+
+    # 1. Fix broken systemd-resolved stub (127.0.0.53), missing, or 0600 /etc/resolv.conf
+    local resolv="${dest}/etc/resolv.conf"
+    mkdir -p "${dest}/etc"
+    if [ -L "$resolv" ] || [ ! -s "$resolv" ] || grep -q '127\.0\.0\.53' "$resolv" 2>/dev/null; then
+        rm -f "$resolv"
+        cat > "$resolv" <<'DNS'
+nameserver 8.8.8.8
+nameserver 1.1.1.1
+DNS
+    fi
+    chmod 0644 "$resolv" 2>/dev/null || true
+
+    # 2. Ensure /etc/hosts resolves localhost + distro hostname (avoids sudo/CLI warnings)
+    local hosts="${dest}/etc/hosts"
+    if [ ! -f "$hosts" ] || ! grep -q '127\.0\.0\.1' "$hosts" 2>/dev/null; then
+        cat > "$hosts" <<HOSTS
+127.0.0.1 localhost ${alias_name} uproot
+::1       localhost ip6-localhost ip6-loopback
+HOSTS
+    elif ! grep -qw "${alias_name}" "$hosts" 2>/dev/null; then
+        printf '127.0.0.1 %s uproot\n' "${alias_name}" >> "$hosts"
+    fi
+    chmod 0644 "$hosts" 2>/dev/null || true
+
+    # 3. Default UTF-8 locale (C.UTF-8 is built-in on Debian 12+, Ubuntu 24+, Kali, Alpine)
+    #    Prevents "perl: warning: Setting locale failed" on fresh minimal LXC images.
+    if [ -d "${dest}/etc/default" ] || [ -f "${dest}/etc/debian_version" ]; then
+        mkdir -p "${dest}/etc/default"
+        cat > "${dest}/etc/default/locale" <<'LOC'
+LANG=C.UTF-8
+LOC
+        chmod 0644 "${dest}/etc/default/locale" 2>/dev/null || true
+    fi
+
+    # 4. Prevent dpkg/apt postinst from failing when trying to start systemd services
+    if [ -f "${dest}/etc/debian_version" ] && [ -d "${dest}/usr/sbin" ] && [ ! -e "${dest}/usr/sbin/policy-rc.d" ]; then
+        cat > "${dest}/usr/sbin/policy-rc.d" <<'PRC'
+#!/bin/sh
+exit 101
+PRC
+        chmod 0755 "${dest}/usr/sbin/policy-rc.d" 2>/dev/null || true
+    fi
+
+    # 5. Ensure standard dirs exist with world-traversable modes so _apt/non-root works
+    mkdir -p "${dest}/root" "${dest}/tmp" "${dest}/var/tmp" "${dest}/dev" "${dest}/proc" "${dest}/sys"
+    chmod 0755 "$dest" "${dest}/etc" 2>/dev/null || true
+    chmod 1777 "${dest}/tmp" "${dest}/var/tmp" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: list
+# ---------------------------------------------------------------------------
+cmd_list() {
+    local arch
+    arch="$(detect_arch)"
+    printf '\n%sAvailable distros (%s)%s\n' "${C_BOLD}" "${arch}" "${C_RESET}"
+    printf 'Storage: %s%s%s\n\n' "${C_DIM}" "${ROOTFS_BASE}" "${C_RESET}"
+    printf '  %-15s %-29s %-12s %s\n' "ALIAS" "NAME" "STATUS" "NOTES"
+    printf '  %-15s %-29s %-12s %s\n' "-----" "----" "------" "-----"
+
+    local entry alias name provider spec note status status_col
+    for entry in "${CATALOG[@]}"; do
+        IFS='|' read -r alias name provider spec note <<< "$entry"
+        if [ -d "${ROOTFS_BASE}/${alias}" ]; then
+            status="installed"
+            status_col="${C_GREEN}"
+        elif resolve_proot_distro_rootfs "$alias" >/dev/null 2>&1; then
+            status="proot-distro"
+            status_col="${C_YELLOW}"
+        else
+            status="available"
+            status_col="${C_DIM}"
+        fi
+        printf '  %s%-15s%s %-29s %s%-12s%s %s\n' \
+            "${C_CYAN}" "$alias" "${C_RESET}" \
+            "$name" \
+            "$status_col" "$status" "${C_RESET}" \
+            "$note"
+    done
+    printf '\nTip: %suproot-distro install debian && uproot-distro login debian%s\n' "${C_BOLD}" "${C_RESET}"
+    if [ "${#PROOT_DISTRO_DIRS[@]}" -gt 0 ]; then
+        printf '     Or boot an existing Termux proot-distro directly: %suproot-distro login <alias> --from-proot-distro%s\n' "${C_DIM}" "${C_RESET}"
+    fi
+    printf '\n'
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: install
+# ---------------------------------------------------------------------------
+resolve_download_url() {
+    local provider="$1"
+    local spec="$2"
+    local arch="$3"
+
+    if [ "$provider" = "lxc" ]; then
+        local lxc_arch base_url html build
+        lxc_arch="$(arch_to_lxc "$arch")"
+        base_url="https://images.linuxcontainers.org/images/${spec}/${lxc_arch}/default/"
+        html="$(curl -fsSL "$base_url")" || die "Failed to query image index: ${base_url}"
+        build="$(printf '%s\n' "$html" | grep -oE '[0-9]{8}_[0-9]{2}:[0-9]{2}' | sort | tail -n 1)"
+        [ -n "$build" ] || die "Could not find latest build timestamp at ${base_url}"
+        printf '%s%s/rootfs.tar.xz\n' "$base_url" "$build"
+    elif [ "$provider" = "alpine" ]; then
+        local base_url yaml fname
+        base_url="https://dl-cdn.alpinelinux.org/alpine/v${spec}/releases/${arch}/"
+        yaml="$(curl -fsSL "${base_url}latest-releases.yaml")" || die "Failed to query Alpine releases: ${base_url}"
+        fname="$(printf '%s\n' "$yaml" | grep -oE "alpine-minirootfs-[0-9.]+-${arch}\.tar\.gz" | head -n 1)"
+        [ -n "$fname" ] || die "Could not find alpine-minirootfs tarball at ${base_url}"
+        printf '%s%s\n' "$base_url" "$fname"
+    else
+        die "Unknown image provider: ${provider}"
+    fi
+}
+
+cmd_install() {
+    local alias="" force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force|-f) force=1; shift ;;
+            -h|--help)
+                printf 'Usage: uproot-distro install <distro> [--force]\n'
+                exit 0
+                ;;
+            -*) die "Unknown option for install: $1" ;;
+            *)
+                if [ -z "$alias" ]; then
+                    alias="$1"
+                else
+                    die "Unexpected extra argument: $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [ -n "$alias" ] || die "Missing distro alias. Run 'uproot-distro list' to see options."
+    local entry
+    entry="$(lookup_catalog "$alias")" || die "Unknown distro '${alias}'. Run 'uproot-distro list'."
+
+    local name provider spec note
+    IFS='|' read -r _ name provider spec note <<< "$entry"
+
+    command -v curl >/dev/null 2>&1 || die "curl is required to download images."
+
+    local dest="${ROOTFS_BASE}/${alias}"
+    if [ -d "$dest" ]; then
+        if [ "$force" -eq 0 ]; then
+            ok "${name} is already installed at ${dest}"
+            printf 'Run: %suproot-distro login %s%s (or pass --force to reinstall)\n' "${C_BOLD}" "$alias" "${C_RESET}"
+            exit 0
+        fi
+        step "Removing previous ${alias} installation..."
+        chmod -R u+w "$dest" 2>/dev/null || true
+        rm -rf "$dest"
+    fi
+
+    local arch url ext cache_file tmp_dest
+    arch="$(detect_arch)"
+    mkdir -p "$ROOTFS_BASE" "$CACHE_DIR"
+
+    step "[1/3] Resolving latest ${name} (${arch}) image..."
+    url="$(resolve_download_url "$provider" "$spec" "$arch")"
+    case "$url" in
+        *.tar.xz) ext="tar.xz" ;;
+        *.tar.gz) ext="tar.gz" ;;
+        *)        ext="tar"    ;;
+    esac
+    cache_file="${CACHE_DIR}/${alias}-${arch}.${ext}"
+
+    step "[2/3] Downloading ${url}"
+    if ! curl -fL --retry 2 --progress-bar -o "${cache_file}.part" "$url"; then
+        rm -f "${cache_file}.part"
+        die "Download failed for ${url}"
+    fi
+    mv -f "${cache_file}.part" "$cache_file"
+
+    tmp_dest="${dest}.tmp.$$"
+    rm -rf "$tmp_dest"
+    step "[3/3] Unpacking rootfs safely (Android/Termux hardlink, UTF-8 & DNS fixups)..."
+    if ! unpack_rootfs_safe "$cache_file" "$tmp_dest" "$alias"; then
+        chmod -R u+w "$tmp_dest" 2>/dev/null || true
+        rm -rf "$tmp_dest"
+        die "Failed to unpack ${cache_file}"
+    fi
+    mv "$tmp_dest" "$dest"
+
+    printf '\n'
+    ok "${name} installed successfully!"
+    printf '  Start shell:      %suproot-distro login %s%s\n' "${C_GREEN}${C_BOLD}" "$alias" "${C_RESET}"
+    printf '  Disposable demo:  %suproot-distro login %s --ephemeral%s\n' "${C_CYAN}" "$alias" "${C_RESET}"
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: login / run
+# ---------------------------------------------------------------------------
+cmd_login() {
+    local mode="$1"
+    shift
+
+    local alias=""
+    local user_spec=""
+    local workdir="/root"
+    local hostname_opt=""
+    local kernel_opt=""
+    local upper_dir=""
+    local ephemeral=0
+    local shared_tmp=0
+    local isolated=0
+    local kill_on_exit=1
+    local from_pd=0
+    local -a binds=()
+    local -a envs=()
+    local -a guest_cmd=()
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --)
+                shift
+                guest_cmd=("$@")
+                break
+                ;;
+            --user|-u)
+                [ $# -ge 2 ] || die "Missing argument for $1"
+                user_spec="$2"; shift 2 ;;
+            --user=*)
+                user_spec="${1#*=}"; shift ;;
+            --bind|-b)
+                [ $# -ge 2 ] || die "Missing argument for $1"
+                binds+=("$2"); shift 2 ;;
+            --bind=*)
+                binds+=("${1#*=}"); shift ;;
+            --env|-e)
+                [ $# -ge 2 ] || die "Missing argument for $1"
+                envs+=("$2"); shift 2 ;;
+            --env=*)
+                envs+=("${1#*=}"); shift ;;
+            --workdir|-w|--cwd)
+                [ $# -ge 2 ] || die "Missing argument for $1"
+                workdir="$2"; shift 2 ;;
+            --workdir=*|--cwd=*)
+                workdir="${1#*=}"; shift ;;
+            --hostname)
+                [ $# -ge 2 ] || die "Missing argument for $1"
+                hostname_opt="$2"; shift 2 ;;
+            --hostname=*)
+                hostname_opt="${1#*=}"; shift ;;
+            --kernel|-k)
+                [ $# -ge 2 ] || die "Missing argument for $1"
+                kernel_opt="$2"; shift 2 ;;
+            --kernel=*)
+                kernel_opt="${1#*=}"; shift ;;
+            --upper)
+                [ $# -ge 2 ] || die "Missing argument for $1"
+                upper_dir="$2"; shift 2 ;;
+            --upper=*)
+                upper_dir="${1#*=}"; shift ;;
+            --ephemeral)
+                ephemeral=1; shift ;;
+            --shared-tmp)
+                shared_tmp=1; shift ;;
+            --isolated)
+                isolated=1; shift ;;
+            --no-kill-on-exit)
+                kill_on_exit=0; shift ;;
+            --kill-on-exit)
+                kill_on_exit=1; shift ;;
+            --from-proot-distro|--proot-distro)
+                from_pd=1; shift ;;
+            -h|--help)
+                print_help; exit 0 ;;
+            -*)
+                die "Unknown option for ${mode}: $1" ;;
+            *)
+                if [ -z "$alias" ]; then
+                    alias="$1"
+                    shift
+                else
+                    guest_cmd=("$@")
+                    break
+                fi
+                ;;
+        esac
+    done
+
+    [ -n "$alias" ] || die "Missing distro alias. Usage: uproot-distro ${mode} <distro> [-- command...]"
+    if [ "$mode" = "run" ] && [ "${#guest_cmd[@]}" -eq 0 ]; then
+        die "Usage: uproot-distro run <distro> [options] -- <command...>"
+    fi
+
+    local uproot_bin
+    uproot_bin="$(find_uproot_bin)" || die "uproot binary not found. Run ./install.sh or set UPROOT_BIN."
+
+    local rootfs=""
+    if rootfs="$(resolve_rootfs_dir "$alias" "$from_pd")"; then
+        :
+    elif [ "$from_pd" -eq 0 ] && resolve_proot_distro_rootfs "$alias" >/dev/null 2>&1; then
+        die "'${alias}' is not installed in uproot-distro yet.\n  Install a dedicated copy:  uproot-distro install ${alias}\n  Or boot Termux proot-distro directly: uproot-distro login ${alias} --from-proot-distro"
+    else
+        die "Distro '${alias}' is not installed. Run: uproot-distro install ${alias}"
+    fi
+
+    EPH_TMP_CLEANUP=""
+    if [ "$ephemeral" -eq 1 ]; then
+        [ -z "$upper_dir" ] || die "Cannot combine --ephemeral with --upper"
+        local tbase="${UPROOT_TMP_DIR:-${TMPDIR:-/tmp}}"
+        EPH_TMP_CLEANUP="${tbase}/uproot_eph_${alias}_$$"
+        mkdir -p "$EPH_TMP_CLEANUP"
+        upper_dir="$EPH_TMP_CLEANUP"
+        trap '[ -n "${EPH_TMP_CLEANUP:-}" ] && { chmod -R u+w "$EPH_TMP_CLEANUP" 2>/dev/null || true; rm -rf "$EPH_TMP_CLEANUP"; }' EXIT INT TERM
+    fi
+
+    local -a args=("-r" "$rootfs" "--cwd=${workdir}" "--hostname=${hostname_opt:-$alias}")
+    # Ensure safe UTF-8 locale and widely-supported TERM on minimal LXC images
+    args+=("-e" "LANG=C.UTF-8")
+    case "${TERM:-xterm-256color}" in
+        xterm|xterm-256color|linux|vt100|screen|screen-256color) ;;
+        *) args+=("-e" "TERM=xterm-256color") ;;
+    esac
+    if [ -n "$user_spec" ]; then
+        args+=("--change-id=${user_spec}")
+    else
+        args+=("-0")
+    fi
+    if [ "$kill_on_exit" -eq 1 ]; then
+        args+=("--kill-on-exit")
+    fi
+    if [ "$from_pd" -eq 1 ]; then
+        args+=("-H")
+    fi
+    if [ -n "$kernel_opt" ]; then
+        args+=("-k" "$kernel_opt")
+    fi
+    if [ -n "$upper_dir" ]; then
+        mkdir -p "$upper_dir"
+        args+=("--upper=${upper_dir}")
+    fi
+    if [ "$shared_tmp" -eq 1 ]; then
+        local htmp="${TMPDIR:-/tmp}"
+        [ -d "$htmp" ] && args+=("-b" "${htmp}:/tmp")
+    fi
+    if [ "$isolated" -eq 0 ] && is_termux && [ -d "/sdcard" ] && [ -r "/sdcard" ]; then
+        args+=("-b" "/sdcard:/sdcard")
+    fi
+
+    local b e
+    for b in "${binds[@]}"; do
+        args+=("-b" "$b")
+    done
+    for e in "${envs[@]}"; do
+        args+=("-e" "$e")
+    done
+
+    if [ "${#guest_cmd[@]}" -eq 0 ]; then
+        if [ -x "${rootfs}/bin/bash" ] || [ -x "${rootfs}/usr/bin/bash" ]; then
+            guest_cmd=("bash" "-l")
+        else
+            guest_cmd=("sh" "-l")
+        fi
+    fi
+
+    if [ -n "${EPH_TMP_CLEANUP:-}" ]; then
+        set +e
+        "$uproot_bin" "${args[@]}" -- "${guest_cmd[@]}"
+        local rc=$?
+        set -e
+        return "$rc"
+    else
+        exec "$uproot_bin" "${args[@]}" -- "${guest_cmd[@]}"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: remove
+# ---------------------------------------------------------------------------
+cmd_remove() {
+    local alias="" yes=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -y|--yes) yes=1; shift ;;
+            -*) die "Unknown option for remove: $1" ;;
+            *)
+                [ -z "$alias" ] || die "Unexpected extra argument: $1"
+                alias="$1"; shift ;;
+        esac
+    done
+    [ -n "$alias" ] || die "Usage: uproot-distro remove <distro> [-y]"
+    local dest="${ROOTFS_BASE}/${alias}"
+    [ -d "$dest" ] || die "Distro '${alias}' is not installed at ${dest}"
+
+    if [ "$yes" -eq 0 ] && [ -t 0 ]; then
+        printf 'Remove %s%s%s (%s)? [y/N] ' "${C_BOLD}" "$alias" "${C_RESET}" "$dest"
+        local ans=""
+        read -r ans || true
+        case "$ans" in
+            y|Y|yes|YES) ;;
+            *) info "Cancelled."; exit 0 ;;
+        esac
+    fi
+
+    step "Removing ${dest}..."
+    chmod -R u+w "$dest" 2>/dev/null || true
+    rm -rf "$dest"
+    ok "Removed '${alias}'."
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: status
+# ---------------------------------------------------------------------------
+cmd_status() {
+    local uproot_bin="(not found)" uproot_ver="(unavailable)"
+    if uproot_bin="$(find_uproot_bin)"; then
+        uproot_ver="$("$uproot_bin" --version 2>/dev/null || printf 'unknown')"
+    fi
+    printf '\n%suProot Environment Status%s\n' "${C_BOLD}" "${C_RESET}"
+    printf '  uproot binary : %s\n' "$uproot_bin"
+    printf '  uproot version: %s\n' "$uproot_ver"
+    printf '  host kernel   : %s (%s)\n' "$(uname -r)" "$(uname -m)"
+    printf '  distro storage: %s\n' "$ROOTFS_BASE"
+    if [ "${#PROOT_DISTRO_DIRS[@]}" -gt 0 ]; then
+        local pd_found=() pb pd pdname seen ex_pd
+        for pb in "${PROOT_DISTRO_DIRS[@]}"; do
+            for pd in "${pb}"/*; do
+                [ -d "$pd" ] || continue
+                pdname="$(basename "$pd")"
+                if [ -d "${pd}/rootfs/etc" ] || [ -d "${pd}/rootfs/usr" ] || [ -d "${pd}/etc" ]; then
+                    seen=0
+                    for ex_pd in "${pd_found[@]+"${pd_found[@]}"}"; do
+                        [ "$ex_pd" = "$pdname" ] && { seen=1; break; }
+                    done
+                    [ "$seen" -eq 0 ] && pd_found+=("$pdname")
+                fi
+            done
+        done
+        if [ "${#pd_found[@]}" -gt 0 ]; then
+            printf '  proot-distro  : %s (reusable via --from-proot-distro)\n' "${pd_found[*]}"
+        else
+            printf '  proot-distro  : %s (reusable via --from-proot-distro)\n' "${PROOT_DISTRO_DIRS[0]}"
+        fi
+    fi
+    printf '  installed     :'
+    local count=0 d
+    if [ -d "$ROOTFS_BASE" ]; then
+        for d in "${ROOTFS_BASE}"/*; do
+            [ -d "$d" ] || continue
+            printf ' %s' "$(basename "$d")"
+            count=$((count + 1))
+        done
+    fi
+    if [ "$count" -eq 0 ]; then
+        printf ' (none yet — run: uproot-distro install debian)'
+    fi
+    printf '\n\n'
+}
+
+# ---------------------------------------------------------------------------
+# Main dispatch
+# ---------------------------------------------------------------------------
+main() {
+    local cmd="${1:-help}"
+    if [ $# -gt 0 ]; then
+        shift
+    fi
+    case "$cmd" in
+        list|ls)          cmd_list "$@" ;;
+        install|add)      cmd_install "$@" ;;
+        login|sh|shell)   cmd_login "login" "$@" ;;
+        run|exec)         cmd_login "run" "$@" ;;
+        remove|rm)        cmd_remove "$@" ;;
+        status|doctor)    cmd_status "$@" ;;
+        -V|--version|version)
+            printf 'uproot-distro %s\n' "$VERSION" ;;
+        -h|--help|help)
+            print_help ;;
+        *)
+            die "Unknown command '${cmd}'. Run 'uproot-distro help' for usage." ;;
+    esac
+}
+
+main "$@"

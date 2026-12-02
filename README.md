@@ -1,17 +1,63 @@
 # uProot
 
-Standalone, zero-`ptrace`, zero-`libc` userspace `chroot` and syscall virtualization runtime for Android/Termux and unprivileged Linux environments.
+[![CI](https://github.com/wahyuzero/uproot/actions/workflows/ci.yml/badge.svg)](https://github.com/wahyuzero/uproot/actions/workflows/ci.yml)
+[![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-blue.svg)](LICENSE)
 
-> **Status:** Active development — public source release coming soon.
+Fast, rootless Linux containers on Android/Termux and unprivileged Linux — **without `ptrace`, Python, or `libc`**.
 
-## Overview
+`uProot` compiles to a single **`~577 KB`** static ELF (`aarch64`, `x86_64`, `armv7l`) and runs real distributions (`Debian`, `Ubuntu`, `Kali`, `Alpine`, `Arch`), toolchains (`GCC`, `Go`, `Rust`, `Node`), desktops (`XFCE4`, `LXQt`, `Wayland`), and browsers (`Firefox`, `Chromium` WebGL) directly in userspace.
 
-- **Zero `ptrace`:** In-process syscall virtualization via Tier-2 cBPF + `SIGSYS` with an AArch64 `svc #0` fast-path.
-- **Freestanding static binary:** Zero runtime dependencies (`-nostdlib -ffreestanding`), supporting `aarch64`, `x86_64`, and `armv7l`.
-- **Broad compatibility:** Android 6–16 (`Linux 3.5 – 6.12+`, `4 KB` & `16 KB` pages) and unprivileged desktop/server Linux.
-- **Multi-distro ready:** Verified across Debian, Ubuntu, Alpine, Arch Linux, Void Linux, and openSUSE Tumbleweed.
-- **Userspace OverlayFS:** Stateless writable `--upper` layer over read-only rootfs.
+> Actively developed on everyday Android devices (Termux) — see [Tested Environments](docs/TESTED.md) & [Roadmap](docs/ROADMAP.md).
+
+## Why uProot?
+
+- **Zero `ptrace` bottleneck:** In-process Tier-2 cBPF + AArch64 `svc #0` fast-path; hot I/O (`read`, `write`, `futex`, `epoll`, `mmap`) stays native in kernel (`105×` `getuid`, `40×` `getcwd`, `4.9×–6.9×` file `open`/`stat` vs baseline).
+- **Tiny & self-contained:** Single `~577 KB` freestanding binary (`0` runtime deps, **MPL-2.0**).
+- **Built-in OverlayFS & hardlinks:** `--upper` writable CoW layers, `--ephemeral` disposable sandboxes, `/sdcard` `noexec` execution, and `.uphl_store` hardlink emulation.
+- **Drop-in `uproot-distro` UX:** One-command rootfs setup, non-root `--user`, or reuse existing `proot-distro` containers via `--from-proot-distro`.
+
+## Quick Start
+
+Install prebuilt binaries (no compiler required):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/install.sh | sh
+uproot-distro install alpine              # Quick ~3 MB demo (or 'debian', 'ubuntu-26', 'kali')
+uproot-distro login alpine --ephemeral    # Disposable OverlayFS sandbox
+```
+
+Or build from source (`clang`, `lld`, `make` — Termux: `pkg install clang lld make`):
+
+```sh
+./install.sh --build                      # Build & install 'uproot' + 'uproot-distro'
+./uproot -r ./rootfs -0 -- /bin/sh        # Direct CLI (run './uproot --help' for options)
+./uproot -r ./rootfs -0 --upper=/tmp/ovl -b /host:/mnt:ro -- /bin/sh
+```
+
+Cross-compile release binaries: `make ARCH=aarch64|x86_64|armv7l` or `make prebuilt`.
+
+## Platform Support
+
+| Target | Page Size | Status |
+|---|---|---|
+| **Android 6–14 (`Linux 3.5–6.1`, `aarch64`)** | `4 KB` | Live-tested (`4.14.113` & `5.10.209`) |
+| **Android 15–16 (`Linux 6.6–6.12+`)** | `4 KB` / `16 KB` | Implemented (`16 KB` device check pending) |
+| **Linux Desktop / Server (`x86_64`, `aarch64`, `armv7l`)** | `4 KB`–`64 KB` | CI-tested (`x86_64`) & live (`aarch64`) |
+
+## Status & Docs
+
+- **Today:** `Debian 12/13`, `Ubuntu 24/26`, `Kali`, `Alpine`, `Devuan`, `Void`, `openSUSE`, `Arch` — `apt`/`pacman`/`apk`, `GCC`/`Go`/`Rust`/`Node`, `XFCE4`/`LXQt`/`Wayland`, `Firefox`/`Chromium` WebGL, & `uproot-distro`.
+- **Next:** High-FD band, multi-layer OverlayFS, CLI Phase 2 (`termux-chroot`), virtual `CLONE_NEWUSER`, portable GPU sidecar, & device checks (`Android <= 12` / `armv7l`, `Android 15+` `16 KB`, `ARMv9`).
+- **Docs:** [Architecture](docs/ARCHITECTURE.md) · [Tested Environments](docs/TESTED.md) · [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md)
+
+## Support
+
+Independent project built on everyday Android devices. Optional support helps fund hardware testing (`Android <= 12` / `armv7l`, `Android 15+` `16 KB`, `ARMv9`) and ongoing work:
+
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-ea4aaa?style=flat&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/wahyuzero)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-ff5e5b?style=flat&logo=ko-fi&logoColor=white)](https://ko-fi.com/frugaldev)
+[![Saweria](https://img.shields.io/badge/Saweria-e08e0b?style=flat&logo=buymeacoffee&logoColor=white)](https://saweria.co/frugaldev)
 
 ## License
 
-[Mozilla Public License 2.0](LICENSE) (MPL-2.0).
+Licensed under the **Mozilla Public License Version 2.0** ([`LICENSE`](LICENSE)).

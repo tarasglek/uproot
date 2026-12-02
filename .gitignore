@@ -1,0 +1,20 @@
+# Compiled binaries & build intermediates
+/uproot
+src/*.o
+src/build/
+build/
+prebuilt/
+
+# Local test rootfs directories & overlays
+*-rootfs/
+/alpine-rootfs/
+/debian-rootfs/
+ovl*/
+*.tmp
+
+# Editor & OS noise
+*.swp
+*.swo
+*~
+.DS_Store
+__pycache__/
