@@ -72,22 +72,22 @@ curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproo
 | **stat 16K** | `36.9ms` | `96.5ms` | `161ms` | `96.5ms` | `4991ms` |
 | **open 16K** | `76.5ms` | `142ms` | `248ms` | `147ms` | `5622ms` |
 
-### Samsung Galaxy Note10+ (`Exynos 9825`, Android 12, Linux `4.14.113`) — *Pending*
+### Samsung Galaxy Note10+ (`Exynos 9825`, Android 12, Linux `4.14.113`, Debian 13)
 
 | Workload | Host | uProot | `--upper` | PRoot |
 |---|---:|---:|---:|---:|
-| **Boot x10** | - | - | - | - |
-| **Spawn x80** | - | - | - | - |
-| **VFS 1K** | - | - | - | - |
-| **Tree x3** | - | - | - | - |
-| **I/O 16MB** | - | - | - | - |
+| **Boot x10** | - | `186ms` | `199ms` | `524ms` |
+| **Spawn x80** | `1532ms` | `721ms` | `765ms` | `722ms` |
+| **VFS 1K** | `328ms` | `433ms` | `533ms` | `2505ms` |
+| **Tree x3** | `782ms` | `2837ms` | `4679ms` | `22792ms` |
+| **I/O 16MB** | `160ms` | `163ms` | `207ms` | `224ms` |
 
 | Syscall (`--syscall`) | Host | uProot | `no-fast` | `--upper` | PRoot |
 |---|---:|---:|---:|---:|---:|
-| **uid 100K** | - | - | - | - | - |
-| **cwd 16K** | - | - | - | - | - |
-| **stat 16K** | - | - | - | - | - |
-| **open 16K** | - | - | - | - | - |
+| **uid 100K** | `44.3ms` | `3.7ms` | `470ms` | `6.0ms` | `14216ms` |
+| **cwd 16K** | `12.7ms` | `1.2ms` | `73.6ms` | `2.5ms` | `2794ms` |
+| **stat 16K** | `35.6ms` | `101ms` | `171ms` | `97.1ms` | `5068ms` |
+| **open 16K** | `87.1ms` | `141ms` | `259ms` | `155ms` | `6507ms` |
 
 ## Platform Support
 
