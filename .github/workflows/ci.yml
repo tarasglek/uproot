@@ -146,6 +146,7 @@ jobs:
           make ARCH=x86_64
           ./uproot --version
           sh -n install.sh
+          sh -n scripts/uproot-bench
           bash -n scripts/uproot-distro
 
           mkdir -p /tmp/alpine-x86_64 /tmp/ovl_ci /tmp/ci_prefix
@@ -156,6 +157,9 @@ jobs:
           ./uproot -r /tmp/alpine-x86_64 -i 0:0 --upper=/tmp/ovl_ci -- \
             sh -c 'id -u | grep -qx 0 && echo ci_ok > /etc/ci_probe && cat /etc/ci_probe'
           ./uproot -r /tmp/alpine-x86_64 -i 1000:1001 sh -c 'id -u; id -g' | tr '\n' ':' | grep -qx '1000:1001:'
+          UPROOT_BIN="$PWD/uproot" ./scripts/uproot-bench --help >/dev/null
+          UPROOT_BIN="$PWD/uproot" ./scripts/uproot-bench -r /tmp/alpine-x86_64
+          UPROOT_BIN="$PWD/uproot" ./scripts/uproot-bench -r /tmp/alpine-x86_64 --syscall
           ./install.sh --prefix /tmp/ci_prefix
           /tmp/ci_prefix/bin/uproot --version
           /tmp/ci_prefix/bin/uproot-distro --help >/dev/null

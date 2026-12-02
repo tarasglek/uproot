@@ -22,19 +22,38 @@ Install prebuilt binaries (no compiler required):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/install.sh | sh
-uproot-distro install alpine              # Quick ~3 MB demo (or 'debian', 'ubuntu-26', 'kali')
-uproot-distro login alpine --ephemeral    # Disposable OverlayFS sandbox
+```
+
+Boot a quick ~3 MB Alpine demo in an ephemeral OverlayFS sandbox (or `debian`, `ubuntu-26`, `kali`):
+
+```sh
+uproot-distro install alpine
+uproot-distro login alpine --ephemeral
 ```
 
 Or build from source (`clang`, `lld`, `make` — Termux: `pkg install clang lld make`):
 
 ```sh
-./install.sh --build                      # Build & install 'uproot' + 'uproot-distro'
-./uproot -r ./rootfs -0 -- /bin/sh        # Direct CLI (run './uproot --help' for options)
+./install.sh --build
+./uproot -r ./rootfs -0 -- /bin/sh
 ./uproot -r ./rootfs -0 --upper=/tmp/ovl -b /host:/mnt:ro -- /bin/sh
 ```
 
 Cross-compile release binaries: `make ARCH=aarch64|x86_64|armv7l` or `make prebuilt`.
+
+## Benchmark
+
+Run a self-cleaning speed test via [`scripts/uproot-bench`](scripts/uproot-bench) (pure `sh`, no compiler required):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproot-bench | sh
+```
+
+For raw syscall timings (`--syscall`, requires `clang` + `lld` — Termux: `pkg install clang lld`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproot-bench | sh -s -- --syscall
+```
 
 ## Platform Support
 
