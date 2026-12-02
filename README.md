@@ -43,7 +43,7 @@ Cross-compile release binaries: `make ARCH=aarch64|x86_64|armv7l` or `make prebu
 
 ## Benchmark
 
-Run a self-cleaning speed test via [`scripts/uproot-bench`](scripts/uproot-bench) (pure `sh`, no compiler required):
+Run a self-cleaning speed test via [`scripts/uproot-bench`](scripts/uproot-bench) (pure `sh`, no compiler required; add `--with-proot` to include `PRoot`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproot-bench | sh
@@ -54,6 +54,40 @@ For raw syscall timings (`--syscall`, requires `clang` + `lld` — Termux: `pkg 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproot-bench | sh -s -- --syscall
 ```
+
+### Xiaomi Redmi 14C (`mt6768`, Android 14, Linux `5.10.209`, Alpine)
+
+| Workload | Host | uProot | `--upper` | PRoot |
+|---|---:|---:|---:|---:|
+| **Boot x10** | - | `179ms` | `181ms` | `506ms` |
+| **Spawn x80** | `1774ms` | `210ms` | `311ms` | `482ms` |
+| **VFS 1K** | `282ms` | `346ms` | `526ms` | `2147ms` |
+| **Tree x3** | `80.9ms` | `96.9ms` | `174ms` | `596ms` |
+| **I/O 16MB** | `176ms` | `312ms` | `369ms` | `390ms` |
+
+| Syscall (`--syscall`) | Host | uProot | `no-fast` | `--upper` | PRoot |
+|---|---:|---:|---:|---:|---:|
+| **uid 100K** | `72.1ms` | `6.9ms` | `376ms` | `7.5ms` | `16300ms` |
+| **cwd 16K** | `22.6ms` | `2.9ms` | `59.7ms` | `1.2ms` | `3124ms` |
+| **stat 16K** | `36.9ms` | `96.5ms` | `161ms` | `96.5ms` | `4991ms` |
+| **open 16K** | `76.5ms` | `142ms` | `248ms` | `147ms` | `5622ms` |
+
+### Samsung Galaxy Note10+ (`Exynos 9825`, Android 12, Linux `4.14.113`) — *Pending*
+
+| Workload | Host | uProot | `--upper` | PRoot |
+|---|---:|---:|---:|---:|
+| **Boot x10** | - | - | - | - |
+| **Spawn x80** | - | - | - | - |
+| **VFS 1K** | - | - | - | - |
+| **Tree x3** | - | - | - | - |
+| **I/O 16MB** | - | - | - | - |
+
+| Syscall (`--syscall`) | Host | uProot | `no-fast` | `--upper` | PRoot |
+|---|---:|---:|---:|---:|---:|
+| **uid 100K** | - | - | - | - | - |
+| **cwd 16K** | - | - | - | - | - |
+| **stat 16K** | - | - | - | - | - |
+| **open 16K** | - | - | - | - | - |
 
 ## Platform Support
 
