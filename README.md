@@ -14,4 +14,4 @@ Standalone, zero-`ptrace`, zero-`libc` userspace `chroot` and syscall virtualiza
 
 ## License
 
-Mozilla Public License 2.0 (MPL-2.0).
+[Mozilla Public License 2.0](LICENSE) (MPL-2.0).
