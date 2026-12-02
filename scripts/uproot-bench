@@ -4,7 +4,11 @@ set -eu
 WORK=""
 ROOTFS=""
 OPT_SYSCALL=0
+OPT_PROOT=0
 UPROOT_BIN="${UPROOT_BIN:-}"
+PROOT_BIN=""
+HOST_TRUE=""
+HOST_SH=""
 
 cleanup() {
     if [ -n "$ROOTFS" ] && [ -d "$ROOTFS/tmp" ]; then
@@ -25,6 +29,7 @@ Usage: uproot-bench [options]
 Options:
   -r, --rootfs <dir>   Use existing rootfs (default: reuse Alpine or temp ~3 MB)
       --syscall        Compile & run optional C syscall microbenchmark
+      --with-proot     Also benchmark PRoot side-by-side (requires proot in PATH)
   -h, --help           Show this help text
 
 Optional --syscall prerequisites (not installed automatically):
@@ -47,6 +52,9 @@ while [ $# -gt 0 ]; do
             ;;
         --syscall)
             OPT_SYSCALL=1
+            ;;
+        --with-proot)
+            OPT_PROOT=1
             ;;
         -h|--help)
             usage
@@ -79,6 +87,24 @@ find_uproot() {
     for p in "./uproot" "${PREFIX:-}/bin/uproot" "$HOME/.local/bin/uproot"; do
         if [ -n "$p" ] && [ -x "$p" ]; then
             UPROOT_BIN="$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_host_bins() {
+    for p in "${PREFIX:-}/bin/sh" "/bin/sh" "/system/bin/sh"; do
+        if [ -n "$p" ] && [ -x "$p" ]; then
+            HOST_SH="$p"
+            break
+        fi
+    done
+    [ -n "$HOST_SH" ] || HOST_SH="/bin/sh"
+
+    for p in "/usr/bin/true" "/bin/true" "${PREFIX:-}/bin/true" "/system/bin/true"; do
+        if [ -n "$p" ] && [ -x "$p" ]; then
+            HOST_TRUE="$p"
             return 0
         fi
     done
@@ -211,8 +237,20 @@ if [ "$OPT_SYSCALL" -eq 1 ]; then
 fi
 
 if ! find_uproot; then
-    printf 'error: uproot binary not found.\nInstall first:\n  curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/install.sh | sh\n' >&2
+    if [ "$(uname -n 2>/dev/null || true)" = "uproot" ] || [ -n "${_TDOCKER_CFG_FD:-}" ] || [ -n "${_TDOCKER_BPF:-}" ]; then
+        printf 'error: uproot binary not found (run from host shell, not inside guest).\n' >&2
+        exit 1
+    fi
+    printf 'error: uproot binary not found.\nRun from host shell (not inside guest), or install first:\n  curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/install.sh | sh\n' >&2
     exit 1
+fi
+
+if [ "$OPT_PROOT" -eq 1 ]; then
+    PROOT_BIN="$(command -v proot 2>/dev/null || true)"
+    if [ -z "$PROOT_BIN" ] || [ ! -x "$PROOT_BIN" ]; then
+        printf 'error: --with-proot requested, but proot was not found in PATH.\n' >&2
+        exit 1
+    fi
 fi
 
 TMP_BASE="${UPROOT_TMP_DIR:-${TMPDIR:-/tmp}}"
@@ -223,8 +261,15 @@ mkdir -p "$UPPER"
 
 init_timer
 find_or_fetch_rootfs
+find_host_bins || true
 mkdir -p "$ROOTFS/tmp" 2>/dev/null || true
 chmod 1777 "$ROOTFS/tmp" 2>/dev/null || true
+
+HOST_TMP_DIR="$WORK"
+if [ -d "$ROOTFS/tmp" ] && (mkdir -p "$ROOTFS/tmp/.ub_probe" 2>/dev/null); then
+    rmdir "$ROOTFS/tmp/.ub_probe" 2>/dev/null || true
+    HOST_TMP_DIR="$ROOTFS/tmp"
+fi
 
 run_uproot() {
     "$UPROOT_BIN" -r "$ROOTFS" -0 "$@"
@@ -234,6 +279,16 @@ run_upper() {
     rm -rf "$UPPER"
     mkdir -p "$UPPER"
     "$UPROOT_BIN" -r "$ROOTFS" -0 --upper="$UPPER" "$@"
+}
+
+run_proot() {
+    if [ -d /dev ]; then
+        env -u LD_PRELOAD PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            "$PROOT_BIN" -w / -b /dev -r "$ROOTFS" -0 "$@"
+    else
+        env -u LD_PRELOAD PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            "$PROOT_BIN" -w / -r "$ROOTFS" -0 "$@"
+    fi
 }
 
 time_cmd() {
@@ -270,8 +325,24 @@ time_boot_upper() {
     fmt_ms "$t0" "$t1"
 }
 
+time_boot_proot() {
+    t0="$(now_ns)"
+    i=0
+    while [ "$i" -lt 10 ]; do
+        run_proot /bin/true >/dev/null 2>&1 || { printf 'n/a'; return 0; }
+        i=$((i + 1))
+    done
+    t1="$(now_ns)"
+    fmt_ms "$t0" "$t1"
+}
+
+host_spawn_80() {
+    [ -n "$HOST_TRUE" ] || return 1
+    "$HOST_SH" -c 'i=0; while [ $i -lt 80 ]; do "$1"; i=$((i+1)); done' _ "$HOST_TRUE"
+}
+
 host_vfs_1k() {
-    hd="$WORK/h_vfs"
+    hd="$HOST_TMP_DIR/.ub_hvfs"
     rm -rf "$hd" && mkdir -p "$hd" && seq 1 1000 | (cd "$hd" && xargs touch) && seq 1 1000 | (cd "$hd" && xargs stat >/dev/null) && rm -rf "$hd"
 }
 
@@ -284,7 +355,7 @@ host_tree_x3() {
 }
 
 host_io_16m() {
-    hf="$WORK/h_io.bin"
+    hf="$HOST_TMP_DIR/.ub_hio"
     dd if=/dev/zero of="$hf" bs=4096 count=4096 2>/dev/null && sha256sum "$hf" >/dev/null && rm -f "$hf"
 }
 
@@ -297,31 +368,55 @@ printf '\nuProot Bench (%s)\n' "$ARCH"
 
 if [ "$OPT_SYSCALL" -eq 0 ]; then
     run_uproot -- /bin/true >/dev/null 2>&1 || true
+    if [ "$OPT_PROOT" -eq 1 ]; then
+        run_proot /bin/true >/dev/null 2>&1 || true
+    fi
 
     b_uproot="$(time_boot_uproot)"
     b_upper="$(time_boot_upper)"
+    [ "$OPT_PROOT" -eq 1 ] && b_proot="$(time_boot_proot)"
 
+    if [ -n "$HOST_TRUE" ]; then
+        s_host="$(time_cmd host_spawn_80)"
+    else
+        s_host="-"
+    fi
     s_uproot="$(time_cmd run_uproot -- /bin/sh -c "$guest_spawn_cmd")"
     s_upper="$(time_cmd run_upper -- /bin/sh -c "$guest_spawn_cmd")"
+    [ "$OPT_PROOT" -eq 1 ] && s_proot="$(time_cmd run_proot /bin/sh -c "$guest_spawn_cmd")"
 
     v_host="$(time_cmd host_vfs_1k)"
     v_uproot="$(time_cmd run_uproot -- /bin/sh -c "$guest_vfs_cmd")"
     v_upper="$(time_cmd run_upper -- /bin/sh -c "$guest_vfs_cmd")"
+    [ "$OPT_PROOT" -eq 1 ] && v_proot="$(time_cmd run_proot /bin/sh -c "$guest_vfs_cmd")"
 
+    # Warm kernel dentry/inode cache on $ROOTFS so Host and guest Tree x3 see comparable cache state
+    host_tree_x3 >/dev/null 2>&1 || true
     t_host="$(time_cmd host_tree_x3)"
     t_uproot="$(time_cmd run_uproot -- /bin/sh -c "$guest_tree_cmd")"
     t_upper="$(time_cmd run_upper -- /bin/sh -c "$guest_tree_cmd")"
+    [ "$OPT_PROOT" -eq 1 ] && t_proot="$(time_cmd run_proot /bin/sh -c "$guest_tree_cmd")"
 
     i_host="$(time_cmd host_io_16m)"
     i_uproot="$(time_cmd run_uproot -- /bin/sh -c "$guest_io_cmd")"
     i_upper="$(time_cmd run_upper -- /bin/sh -c "$guest_io_cmd")"
+    [ "$OPT_PROOT" -eq 1 ] && i_proot="$(time_cmd run_proot /bin/sh -c "$guest_io_cmd")"
 
-    printf '\n%-13s %-9s %-9s %-9s\n' "Workload" "Host" "uProot" "--upper"
-    printf '%-13s %-9s %-9s %-9s\n' "Boot x10" "-" "$b_uproot" "$b_upper"
-    printf '%-13s %-9s %-9s %-9s\n' "Spawn x80" "-" "$s_uproot" "$s_upper"
-    printf '%-13s %-9s %-9s %-9s\n' "VFS 1K" "$v_host" "$v_uproot" "$v_upper"
-    printf '%-13s %-9s %-9s %-9s\n' "Tree x3" "$t_host" "$t_uproot" "$t_upper"
-    printf '%-13s %-9s %-9s %-9s\n' "I/O 16MB" "$i_host" "$i_uproot" "$i_upper"
+    if [ "$OPT_PROOT" -eq 1 ]; then
+        printf '\n%-13s %-9s %-9s %-9s %-9s\n' "Workload" "Host" "uProot" "--upper" "PRoot"
+        printf '%-13s %-9s %-9s %-9s %-9s\n' "Boot x10" "-" "$b_uproot" "$b_upper" "$b_proot"
+        printf '%-13s %-9s %-9s %-9s %-9s\n' "Spawn x80" "$s_host" "$s_uproot" "$s_upper" "$s_proot"
+        printf '%-13s %-9s %-9s %-9s %-9s\n' "VFS 1K" "$v_host" "$v_uproot" "$v_upper" "$v_proot"
+        printf '%-13s %-9s %-9s %-9s %-9s\n' "Tree x3" "$t_host" "$t_uproot" "$t_upper" "$t_proot"
+        printf '%-13s %-9s %-9s %-9s %-9s\n' "I/O 16MB" "$i_host" "$i_uproot" "$i_upper" "$i_proot"
+    else
+        printf '\n%-13s %-9s %-9s %-9s\n' "Workload" "Host" "uProot" "--upper"
+        printf '%-13s %-9s %-9s %-9s\n' "Boot x10" "-" "$b_uproot" "$b_upper"
+        printf '%-13s %-9s %-9s %-9s\n' "Spawn x80" "$s_host" "$s_uproot" "$s_upper"
+        printf '%-13s %-9s %-9s %-9s\n' "VFS 1K" "$v_host" "$v_uproot" "$v_upper"
+        printf '%-13s %-9s %-9s %-9s\n' "Tree x3" "$t_host" "$t_uproot" "$t_upper"
+        printf '%-13s %-9s %-9s %-9s\n' "I/O 16MB" "$i_host" "$i_uproot" "$i_upper"
+    fi
 
     if command -v clang >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
         printf '\nOptional raw syscall bench: rerun with --syscall\n'
@@ -437,6 +532,7 @@ void _start(void) {
     char cwd[256];
     const char *tgt = "/etc/passwd";
     if (s_stat(tgt, &st) != 0) tgt = "/etc/hosts";
+    if (s_stat(tgt, &st) != 0) tgt = "/bin/sh";
     if (s_stat(tgt, &st) != 0) tgt = "/system/bin/sh";
 
     volatile long sink = 0;
@@ -536,6 +632,8 @@ void bench_run(void) {
     char cwd[256];
     const char *tgt = "/etc/passwd";
     if (s_stat(tgt, &st) != 0) tgt = "/etc/hosts";
+    if (s_stat(tgt, &st) != 0) tgt = "/bin/sh";
+    if (s_stat(tgt, &st) != 0) tgt = "/system/bin/sh";
 
     volatile long sink = 0;
     u64 t0 = ns_now();
@@ -589,18 +687,37 @@ else
 fi
 rm -rf "$UPPER" && mkdir -p "$UPPER"
 res_ovl="$(run_upper -b "$WORK:/mnt" -- /mnt/ub_sys 2>/dev/null || printf 'n/a n/a n/a n/a')"
+if [ "$OPT_PROOT" -eq 1 ]; then
+    res_proot="$(run_proot -b "$WORK:/mnt" /mnt/ub_sys 2>/dev/null || printf 'n/a n/a n/a n/a')"
+fi
 
 set -- $res_host; h1="$(fmt_val "$1")"; h2="$(fmt_val "$2")"; h3="$(fmt_val "$3")"; h4="$(fmt_val "$4")"
 set -- $res_fast; f1="$(fmt_val "$1")"; f2="$(fmt_val "$2")"; f3="$(fmt_val "$3")"; f4="$(fmt_val "$4")"
 set -- $res_ovl;  o1="$(fmt_val "$1")"; o2="$(fmt_val "$2")"; o3="$(fmt_val "$3")"; o4="$(fmt_val "$4")"
+if [ "$OPT_PROOT" -eq 1 ]; then
+    set -- $res_proot; p1="$(fmt_val "$1")"; p2="$(fmt_val "$2")"; p3="$(fmt_val "$3")"; p4="$(fmt_val "$4")"
+fi
 
-if [ -n "$res_slow" ]; then
+if [ -n "$res_slow" ] && [ "$OPT_PROOT" -eq 1 ]; then
+    set -- $res_slow; s1="$(fmt_val "$1")"; s2="$(fmt_val "$2")"; s3="$(fmt_val "$3")"; s4="$(fmt_val "$4")"
+    printf '\n%-11s %-8s %-8s %-9s %-8s %-9s\n' "Syscall" "Host" "uProot" "no-fast" "--upper" "PRoot"
+    printf '%-11s %-8s %-8s %-9s %-8s %-9s\n' "uid 100K"  "$h1" "$f1" "$s1" "$o1" "$p1"
+    printf '%-11s %-8s %-8s %-9s %-8s %-9s\n' "cwd 16K"   "$h2" "$f2" "$s2" "$o2" "$p2"
+    printf '%-11s %-8s %-8s %-9s %-8s %-9s\n' "stat 16K"  "$h3" "$f3" "$s3" "$o3" "$p3"
+    printf '%-11s %-8s %-8s %-9s %-8s %-9s\n' "open 16K"  "$h4" "$f4" "$s4" "$o4" "$p4"
+elif [ -n "$res_slow" ]; then
     set -- $res_slow; s1="$(fmt_val "$1")"; s2="$(fmt_val "$2")"; s3="$(fmt_val "$3")"; s4="$(fmt_val "$4")"
     printf '\n%-11s %-8s %-8s %-9s %-8s\n' "Syscall" "Host" "uProot" "no-fast" "--upper"
     printf '%-11s %-8s %-8s %-9s %-8s\n' "uid 100K"  "$h1" "$f1" "$s1" "$o1"
     printf '%-11s %-8s %-8s %-9s %-8s\n' "cwd 16K"   "$h2" "$f2" "$s2" "$o2"
     printf '%-11s %-8s %-8s %-9s %-8s\n' "stat 16K"  "$h3" "$f3" "$s3" "$o3"
     printf '%-11s %-8s %-8s %-9s %-8s\n' "open 16K"  "$h4" "$f4" "$s4" "$o4"
+elif [ "$OPT_PROOT" -eq 1 ]; then
+    printf '\n%-11s %-9s %-9s %-9s %-9s\n' "Syscall" "Host" "uProot" "--upper" "PRoot"
+    printf '%-11s %-9s %-9s %-9s %-9s\n' "uid 100K"  "$h1" "$f1" "$o1" "$p1"
+    printf '%-11s %-9s %-9s %-9s %-9s\n' "cwd 16K"   "$h2" "$f2" "$o2" "$p2"
+    printf '%-11s %-9s %-9s %-9s %-9s\n' "stat 16K"  "$h3" "$f3" "$o3" "$p3"
+    printf '%-11s %-9s %-9s %-9s %-9s\n' "open 16K"  "$h4" "$f4" "$o4" "$p4"
 else
     printf '\n%-11s %-9s %-9s %-9s\n' "Syscall" "Host" "uProot" "--upper"
     printf '%-11s %-9s %-9s %-9s\n' "uid 100K"  "$h1" "$f1" "$o1"
