@@ -18,6 +18,8 @@ Fast, rootless Linux containers on Android/Termux and unprivileged Linux — **w
 
 ## Quick Start
 
+> **Fresh Termux (F-Droid / GitHub build):** No extra `pkg install` is needed for prebuilt `install.sh`, `uproot-distro`, or the default benchmark (`curl`, `tar`, `gzip`, `xz`, `awk` are already preinstalled). **`termux-setup-storage` is NOT required** (only optional if you want to bind `-b /sdcard:/sdcard`).
+
 Install prebuilt binaries (no compiler required):
 
 ```sh
@@ -43,16 +45,18 @@ Cross-compile release binaries: `make ARCH=aarch64|x86_64|armv7l` or `make prebu
 
 ## Benchmark
 
-Run a self-cleaning speed test via [`scripts/uproot-bench`](scripts/uproot-bench) (pure `sh`, no compiler required; add `--with-proot` to include `PRoot`):
+Run a self-cleaning speed test via [`scripts/uproot-bench`](scripts/uproot-bench) (install `uproot` first via Quick Start above; pure `sh`, zero extra packages needed):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproot-bench | sh
 ```
 
-For raw syscall timings (`--syscall`, requires `clang` + `lld` — Termux: `pkg install clang lld`):
+Optional modes on a **fresh Termux** (`--with-proot` needs `proot`; `--syscall` needs `clang` + `lld`; `termux-setup-storage` is not needed):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproot-bench | sh -s -- --syscall
+pkg update -y && pkg install -y proot clang lld
+curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproot-bench | sh -s -- --with-proot
+curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproot-bench | sh -s -- --syscall --with-proot
 ```
 
 ### Xiaomi Redmi 14C (`mt6768`, Android 14, Linux `5.10.209`, Alpine)

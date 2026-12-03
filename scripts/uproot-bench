@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env sh
 set -eu
 
 WORK=""
@@ -223,6 +223,12 @@ if [ "$OPT_SYSCALL" -eq 1 ]; then
         CC_BIN="clang"
         if command -v lld >/dev/null 2>&1 || command -v ld.lld >/dev/null 2>&1; then
             LD_FLAG="-fuse-ld=lld"
+        elif ! command -v ld >/dev/null 2>&1; then
+            printf 'error: --syscall requires a linker (lld or ld) alongside clang.\nInstall first:\n' >&2
+            printf '  Termux:        pkg install clang lld\n' >&2
+            printf '  Debian/Ubuntu: sudo apt install clang lld\n' >&2
+            printf '  Alpine:        apk add clang lld\n' >&2
+            exit 1
         fi
     elif command -v gcc >/dev/null 2>&1; then
         CC_BIN="gcc"
@@ -248,7 +254,9 @@ fi
 if [ "$OPT_PROOT" -eq 1 ]; then
     PROOT_BIN="$(command -v proot 2>/dev/null || true)"
     if [ -z "$PROOT_BIN" ] || [ ! -x "$PROOT_BIN" ]; then
-        printf 'error: --with-proot requested, but proot was not found in PATH.\n' >&2
+        printf 'error: --with-proot requested, but proot was not found in PATH.\nInstall first:\n' >&2
+        printf '  Termux:        pkg install proot\n' >&2
+        printf '  Debian/Ubuntu: sudo apt install proot\n' >&2
         exit 1
     fi
 fi
