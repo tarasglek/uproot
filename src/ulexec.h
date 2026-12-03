@@ -284,6 +284,8 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_sched_setparam          118
 #define U_NR_sched_setscheduler      119
 #define U_NR_sched_yield             124
+#define U_NR_sched_setaffinity       122
+#define U_NR_sched_getaffinity       123
 #define U_NR_kill                    129
 #define U_NR_tgkill                  131
 #define U_NR_sigaltstack             132
@@ -399,6 +401,8 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_writev                  20
 #define U_NR_access                  21
 #define U_NR_sched_yield             24
+#define U_NR_sched_setaffinity       203
+#define U_NR_sched_getaffinity       204
 #define U_NR_shmget                  29
 #define U_NR_shmat                   30
 #define U_NR_shmctl                  31
@@ -623,6 +627,8 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_sched_setparam          154
 #define U_NR_sched_setscheduler      156
 #define U_NR_sched_yield             158
+#define U_NR_sched_setaffinity       241
+#define U_NR_sched_getaffinity       242
 #define U_NR_nanosleep               162
 #define U_NR_prctl                   172
 #define U_NR_rt_sigreturn            173

@@ -2,6 +2,16 @@
 
 All notable releases and engine milestones of **uProot** are summarized below.
 
+## v0.3.1 — Live Non-Root Per-Core CPU Telemetry (`2026-12-03`)
+
+- **Live per-core `/proc/stat` on SELinux-restricted Android (`src/vproc.c`, `src/ulexec.h`):**
+  - Preserves the native host `/proc/stat` passthrough first on Linux desktop and rooted Android (`Try-Host-First`).
+  - When Android SELinux returns `EACCES` (Android 8–16 non-root), dynamically synthesizes live per-core busy/idle jiffies from `/sys/devices/system/cpu/cpu*/cpuidle/state*/time` (µs, auto-probing SoC state count) and `CLOCK_MONOTONIC` (`USER_HZ = 100`, integer-only math for `-mgeneral-regs-only`), with dynamic `btime` (`CLOCK_REALTIME - CLOCK_BOOTTIME`) and a live idle-ticking fallback when `cpuidle` is unavailable (e.g., virtual emulators).
+  - **NO_HZ_IDLE hybrid wake-poke:** Prevents phantom `100%` busy spikes from stale deep-idle counters via a guarded `sched_setaffinity` flush (respecting the caller's affinity mask, rate-limited `>= 200 ms`, always restored) while leaving genuinely parked cores untouched.
+  - **Same-FD `lseek(0, SEEK_SET)` refresh:** Tracks synthesized `/proc/stat` descriptors in the existing `[648..679]` band (`0` extra BPF instructions) so both re-opening monitors (`htop`, `busybox top`, `cat /proc/stat`) and single-FD rewinding monitors (GNU `procps-ng top` on Debian/Ubuntu/Arch) display live per-core CPU%.
+  - Verified live across **Samsung Galaxy Note10+ (`Exynos 9825`, `4.14.113`)**, **Xiaomi Redmi 10C (`Snapdragon 680`, `4.19.157`)**, and **Xiaomi Redmi 14C (`MediaTek MT6768`, `5.10.209`)** (`htop`, `busybox top`, GNU `procps-ng top`, and `100%` pinned-core burn).
+- **Fresh Termux Docs & Benchmark Polish:** Documented zero-dependency fresh Termux prerequisites, added explicit linker/`proot` hints in `scripts/uproot-bench`, added Redmi 10C (`Snapdragon 680`, `4.19.157`) benchmark tables, and added a concise experimental/security-model caution in `README.md`.
+
 ## v0.3.0 — Public Source Release (`2026-12-02`)
 
 ### Installer, CLI Ergonomics & Distro Launcher

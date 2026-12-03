@@ -15,6 +15,7 @@ Fast, rootless Linux containers on Android/Termux and unprivileged Linux — **w
 - **Tiny & self-contained:** Single `~577 KB` freestanding binary (`0` runtime deps, **MPL-2.0**).
 - **Built-in OverlayFS & hardlinks:** `--upper` writable CoW layers, `--ephemeral` disposable sandboxes, `/sdcard` `noexec` execution, and `.uphl_store` hardlink emulation.
 - **Drop-in `uproot-distro` UX:** One-command rootfs setup, non-root `--user`, or reuse existing `proot-distro` containers via `--from-proot-distro`.
+- **Live non-root CPU telemetry:** Real-time per-core `/proc/stat` on SELinux-locked Android 8–16 (`htop`, GNU `top`, `busybox top`) via `cpuidle` + `CLOCK_MONOTONIC` — no more `offline` / `0%` CPU meters.
 
 > [!CAUTION]
 > **Early experimental software & not a security sandbox:** `uProot` is still early/experimental and has only been hardware-tested on a few devices. Like PRoot, `-0` is a userspace fake root (never real Android root, always bounded by Android's unprivileged app sandbox), **not** a hard VM or isolation boundary — processes run in-process and share Termux/host user permissions, so do not run untrusted code or expose public-facing services alongside sensitive `$HOME` or `/sdcard` data.

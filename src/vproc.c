@@ -17,6 +17,7 @@
 #define U_MFD_CLOEXEC      1U
 #define U_CLOCK_REALTIME   0L
 #define U_CLOCK_MONOTONIC  1L
+#define U_CLOCK_BOOTTIME   7L
 
 #ifndef U_O_DIRECTORY
 #if defined(__x86_64__)
@@ -1136,15 +1137,6 @@ static const char k_cg_v1_unlim_cpu[] = "-1\n";
 static const char k_cg_v1_unlim_mem[] = "9223372036854771712\n";
 static const char k_proc_cg[]   = "0::/\n";
 static const char k_pid_max[]   = "32768\n";
-static const char k_stat_hdr[]      = "cpu  100 0 100 10000 0 0 0 0 0 0\n";
-static const char k_stat_cpu_rest[] = " 100 0 100 10000 0 0 0 0 0 0\n";
-static const char k_stat_tail[] =
-    "intr 0\n"
-    "ctxt 1000\n"
-    "btime 1700000000\n"
-    "processes 100\n"
-    "procs_running 1\n"
-    "procs_blocked 0\n";
 
 static int vproc_is_cgroup_dir(vproc_kind_t kind) {
     return (kind == VPROC_CGROUP_DIR ||
@@ -1182,7 +1174,9 @@ static int vproc_is_virtual_dir(vproc_kind_t kind) {
 }
 
 static int vproc_is_tracked_fd_kind(vproc_kind_t kind) {
-    return (vproc_is_virtual_dir(kind) || kind == VPROC_DEV_FULL) ? 1 : 0;
+    return (vproc_is_virtual_dir(kind) ||
+            kind == VPROC_DEV_FULL ||
+            kind == VPROC_PROC_STAT) ? 1 : 0;
 }
 
 static int vproc_is_cgroup_file(vproc_kind_t kind) {
@@ -1349,13 +1343,340 @@ static size_t format_cg_pids_max(char *buf, size_t cap) {
     return pos;
 }
 
-/* Compute exact byte size of synthesized /proc/stat without acquiring scratch. */
+/* =========================================================================
+ * /proc/stat Synthesis (Tier 2: cpuidle + CLOCK_MONOTONIC)
+ * =========================================================================
+ *
+ * Android SELinux denies /proc/stat to untrusted apps (EACCES). The dispatcher
+ * already tries the real host file first (desktop Linux / rooted Android) and
+ * only lands here on failure, so the content below is rebuilt live from sysfs:
+ *
+ *   /sys/devices/system/cpu/cpu{N}/cpuidle/state{S}/time   idle residency in
+ *       MICROSECONDS; the state count is SoC specific (2 on Exynos/Snapdragon,
+ *       8 on MediaTek), so states are summed until the first unreadable one.
+ *   /sys/devices/system/cpu/cpu{N}/cpufreq/{scaling_cur,scaling_min,scaling_max}_freq
+ *       in kHz, used only by the NO_HZ_IDLE heuristic in synth_proc_stat().
+ *
+ * Math is integer-only (USER_HZ = 100 -> 1 jiffy = 10_000 us) because the
+ * aarch64 build is -mgeneral-regs-only (NEON/FP insn count must stay 0).
+ *
+ * Tiers per core:
+ *   Tier 2: idle_j = sum(state time) / 10_000 ; busy_j = total_j - idle_j
+ *           preceded by a hybrid wake-poke (vproc_stat_poke_core) unless the
+ *           core certainly stayed idle (frozen counter + parked + trusted gov).
+ *   Tier 3: state0 unreadable (emulators, vendor EACCES, hot-unplugged cpu):
+ *           busy_j = previous busy_j (0 if none), idle_j = total_j -> a live
+ *           idle-ticking timeline, never a failed open.
+ */
+
+#define VPROC_STAT_MAX_CORES      64
+#define VPROC_STAT_JIFFY_US       10000ULL         /* USER_HZ = 100 */
+#define VPROC_STAT_NUM_MAX        999999999999ULL  /* 12-digit saturation: 317 years of jiffies */
+#define VPROC_STAT_NUM_DIGITS     12U
+#define VPROC_STAT_SUM_DIGITS     14U              /* 64 * VPROC_STAT_NUM_MAX < 10^14 */
+#define VPROC_STAT_BTIME_MAX      99999999999LL    /* 11 digits (year 5138) */
+#define VPROC_STAT_BTIME_FALLBACK 1700000000ULL
+#define VPROC_CPUIDLE_MAX_STATES  32
+
+/* Tail of synthesized /proc/stat; btime is spliced in dynamically. */
+static const char k_stat_tail_pre[]  = "intr 0\nctxt 1000\nbtime ";
+static const char k_stat_tail_post[] = "\nprocesses 100\nprocs_running 1\nprocs_blocked 0\n";
+
+/* Previous-sample baselines for the monotonic guards and NO_HZ_IDLE detection.
+ * Per-process state: each `top`/`htop` owns its own timeline, so separate
+ * processes never cross-talk. Threads of one process racing on these are benign
+ * (worst case one sample adopts the other's baseline) - no locks. */
+static uint64_t s_stat_last_busy[VPROC_STAT_MAX_CORES];
+static uint64_t s_stat_last_idle[VPROC_STAT_MAX_CORES];
+static uint64_t s_stat_last_idle_us[VPROC_STAT_MAX_CORES];
+static int       s_stat_have_last = 0;
+/* Hybrid wake-poke state (per process): governor verdict per core (-1 unknown,
+ * 0 untrusted, 1 utilization-driven) and CLOCK_MONOTONIC ms of the last poke. */
+static int8_t    s_stat_gov_trusted[VPROC_STAT_MAX_CORES];
+static uint64_t  s_stat_last_poke_ms[VPROC_STAT_MAX_CORES];
+/* Test seams: cpuidle_disabled forces the Tier 3 path; poke_disabled forces
+ * "could not poke" for every core. */
+static volatile uint32_t s_vproc_cpuidle_disabled = 0U;
+static volatile uint32_t s_vproc_stat_poke_disabled = 0U;
+
+/* Read one decimal u64 from a sysfs file. Returns 0 on success, negative errno
+ * otherwise. The transient FD is O_CLOEXEC and closed at once (same pattern as
+ * detect_cpu_count). */
+static int vproc_read_u64_file(const char *path, uint64_t *out) {
+    long fd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)path,
+                          U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) {
+        return (int)fd;
+    }
+    char buf[32];
+    long nr = raw_syscall(U_NR_read, fd, (long)(uintptr_t)buf,
+                          (long)(sizeof(buf) - 1U), 0, 0, 0);
+    raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+    if (nr <= 0) {
+        return (nr < 0) ? (int)nr : -U_EIO;
+    }
+    buf[nr] = '\0';
+
+    uint64_t val = 0;
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10ULL + (uint64_t)(*p - '0');
+        p++;
+        digits++;
+    }
+    if (digits == 0) {
+        return -U_EINVAL;
+    }
+    *out = val;
+    return 0;
+}
+
+/* Read /sys/devices/system/cpu/cpu<cpu><rel>; rel is a short literal suffix. */
+/* Build /sys/devices/system/cpu/cpu<cpu><rel>; rel is a short literal suffix. */
+static void vproc_cpu_path(char *path, size_t cap, int cpu, const char *rel) {
+    size_t pos = 0;
+    buf_append_str(path, cap, &pos, "/sys/devices/system/cpu/cpu");
+    buf_append_u64(path, cap, &pos, (uint64_t)cpu);
+    buf_append_str(path, cap, &pos, rel);
+    path[pos] = '\0';
+}
+
+static int vproc_read_cpu_file(int cpu, const char *rel, uint64_t *out) {
+    char path[96];
+    vproc_cpu_path(path, sizeof(path) - 1U, cpu, rel);
+    return vproc_read_u64_file(path, out);
+}
+
+/* Read one short whitespace/newline-terminated token from a sysfs file (e.g.
+ * scaling_governor) into out[out_sz]. Returns 0 on success, negative errno
+ * otherwise; the transient FD is O_CLOEXEC and closed at once. */
+static int vproc_read_cpu_str(int cpu, const char *rel, char *out, size_t out_sz) {
+    char path[96];
+    vproc_cpu_path(path, sizeof(path) - 1U, cpu, rel);
+    long fd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)path,
+                          U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) {
+        return (int)fd;
+    }
+    char buf[32];
+    long nr = raw_syscall(U_NR_read, fd, (long)(uintptr_t)buf,
+                          (long)(sizeof(buf) - 1U), 0, 0, 0);
+    raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+    if (nr <= 0) {
+        return (nr < 0) ? (int)nr : -U_EIO;
+    }
+    buf[nr] = '\0';
+    size_t n = 0;
+    while (n + 1U < out_sz && buf[n] != '\0' && buf[n] != '\n' && buf[n] != '\r' &&
+           buf[n] != ' ' && buf[n] != '\t') {
+        out[n] = buf[n];
+        n++;
+    }
+    out[n] = '\0';
+    return 0;
+}
+
+/* Sum cpuidle/state{0..N}/time (us) for one core; N is SoC specific, so the
+ * loop stops at the first unreadable state. Returns 0 on success and negative
+ * errno when state0 itself is unreadable (Tier 3); a later state missing is the
+ * normal end of the table. */
+static __attribute__((noinline)) int vproc_read_core_idle_us(int cpu, uint64_t *out_us) {
+    uint64_t sum = 0;
+    for (int state = 0; state < VPROC_CPUIDLE_MAX_STATES; state++) {
+        char rel[32];
+        size_t pos = 0;
+        buf_append_str(rel, sizeof(rel) - 1U, &pos, "/cpuidle/state");
+        buf_append_u64(rel, sizeof(rel) - 1U, &pos, (uint64_t)state);
+        buf_append_str(rel, sizeof(rel) - 1U, &pos, "/time");
+        rel[pos] = '\0';
+
+        uint64_t v = 0;
+        int rc = vproc_read_cpu_file(cpu, rel, &v);
+        if (rc != 0) {
+            if (state == 0) {
+                return rc;
+            }
+            break;
+        }
+        sum += v;
+    }
+    *out_us = sum;
+    return 0;
+}
+
+/* 1 when cpu sits at its cpufreq floor: cur/min/max all readable, min < max
+ * (not a frequency-pinned policy) and cur <= min. Under utilization-driven
+ * governors (schedutil) only idle cores park at scaling_min_freq. */
+static __attribute__((noinline)) int vproc_core_freq_parked_at_min(int cpu) {
+    uint64_t cur = 0;
+    uint64_t min = 0;
+    uint64_t max = 0;
+    if (vproc_read_cpu_file(cpu, "/cpufreq/scaling_cur_freq", &cur) != 0 ||
+        vproc_read_cpu_file(cpu, "/cpufreq/scaling_min_freq", &min) != 0 ||
+        vproc_read_cpu_file(cpu, "/cpufreq/scaling_max_freq", &max) != 0) {
+        return 0;
+    }
+    return (min < max && cur <= min) ? 1 : 0;
+}
+
+/* 1 when cpu's cpufreq governor is utilization-driven (schedutil, interactive,
+ * ondemand, conservative): only then does "parked at scaling_min_freq" imply
+ * "idle". Under `performance` the policy never sits at min; under `powersave` a
+ * busy core sits at min and would be misclassified. Unreadable/other -> 0.
+ * The verdict is cached per core (-1 unknown, 0 untrusted, 1 trusted) because
+ * the governor rarely changes. */
+static int vproc_core_governor_trusted(int cpu) {
+    static int gov_init = 0;
+    if (!gov_init) {
+        u_memset(s_stat_gov_trusted, 0xff, sizeof(s_stat_gov_trusted));
+        gov_init = 1;
+    }
+    int t = (int)s_stat_gov_trusted[cpu];
+    if (t < 0) {
+        char gov[32];
+        t = 0;
+        if (vproc_read_cpu_str(cpu, "/cpufreq/scaling_governor", gov, sizeof(gov)) == 0 &&
+            (u_strcmp(gov, "schedutil") == 0 || u_strcmp(gov, "interactive") == 0 ||
+             u_strcmp(gov, "ondemand") == 0 || u_strcmp(gov, "conservative") == 0)) {
+            t = 1;
+        }
+        s_stat_gov_trusted[cpu] = (int8_t)t;
+    }
+    return t;
+}
+
+/* CLOCK_MONOTONIC in microseconds (0 if the clock is unusable). */
+static uint64_t vproc_stat_mono_us(void) {
+    u_timespec_t ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+    if (raw_syscall(U_NR_clock_gettime, U_CLOCK_MONOTONIC,
+                    (long)(uintptr_t)&ts, 0, 0, 0, 0) == 0 &&
+        ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+    }
+    return 0;
+}
+
+/* total_j = CLOCK_MONOTONIC(us) / 10_000. MONOTONIC (not BOOTTIME) matches
+ * cpuidle, whose counters stop during suspend. */
+static uint64_t vproc_stat_total_jiffies(void) {
+    return vproc_stat_mono_us() / VPROC_STAT_JIFFY_US;
+}
+
+/* CPU affinity masks are little-endian byte arrays for sched_[sg]etaffinity on
+ * all three targets (bit c lives in byte c >> 3, bit c & 7). 128 bytes covers
+ * CONFIG_NR_CPUS up to 1024; the kernel accepts len >= its cpumask_size(). */
+#define VPROC_STAT_AFFINITY_BYTES 128U
+#define VPROC_STAT_POKE_MIN_MS    200ULL
+
+static void vproc_mask_set_bit(uint8_t *mask, int cpu) {
+    mask[cpu >> 3] |= (uint8_t)(1U << (cpu & 7));
+}
+
+static int vproc_mask_has_bit(const uint8_t *mask, int cpu) {
+    return (mask[cpu >> 3] >> (cpu & 7)) & 1;
+}
+
+/* Hybrid wake-poke: migrate the calling thread to `cpu` so an idle core exits
+ * idle (the kernel then flushes its cpuidle accounting), re-read CLOCK_MONOTONIC
+ * and the cpuidle state times for that core, and ALWAYS restore `orig`.
+ *
+ * Physics: cpuidle/state<S>/time is updated only when the core EXITS idle, so
+ * between two idle exits the counter is stale by the whole in-progress idle
+ * period. The real /proc/stat never shows this because under NO_HZ it freezes
+ * BOTH the idle and the busy counter of a sleeping core; we derive busy = wall
+ * - idle, hence any idle-counter staleness turns into phantom busy (measured:
+ * 4/16 samples at 1.5 s on Exynos 9825). Waking the core forces the flush.
+ * Side effect: idle cores are woken for microseconds, rate-limited per core.
+ *
+ * Returns 1 with fresh *total_j / *idle_us when the core was poked and re-read,
+ * 0 when it could not be poked (caller falls back to the stale-counter logic). */
+static __attribute__((noinline)) int vproc_stat_poke_core(int cpu, const uint8_t *orig,
+                                                          uint64_t *total_j,
+                                                          uint64_t *idle_us) {
+    uint8_t poke[VPROC_STAT_AFFINITY_BYTES];
+    u_memset(poke, 0, sizeof(poke));
+    vproc_mask_set_bit(poke, cpu);
+
+    int ok = 0;
+    if (raw_syscall(U_NR_sched_setaffinity, 0, (long)sizeof(poke),
+                    (long)(uintptr_t)poke, 0, 0, 0) == 0) {
+        uint64_t tj = vproc_stat_total_jiffies();
+        uint64_t ius = 0;
+        if (vproc_read_core_idle_us(cpu, &ius) == 0) {
+            *total_j = tj;
+            *idle_us = ius;
+            ok = 1;
+        }
+    }
+    /* Never leave the thread's affinity modified, even if the poke failed. */
+    raw_syscall(U_NR_sched_setaffinity, 0, (long)VPROC_STAT_AFFINITY_BYTES,
+                (long)(uintptr_t)orig, 0, 0, 0);
+    return ok;
+}
+
+/* btime = CLOCK_REALTIME - CLOCK_BOOTTIME (seconds); static fallback on failure. */
+static uint64_t vproc_stat_btime(void) {
+    u_timespec_t rt;
+    u_timespec_t bt;
+    rt.tv_sec = 0;
+    rt.tv_nsec = 0;
+    bt.tv_sec = 0;
+    bt.tv_nsec = 0;
+    if (raw_syscall(U_NR_clock_gettime, U_CLOCK_REALTIME,
+                    (long)(uintptr_t)&rt, 0, 0, 0, 0) == 0 &&
+        raw_syscall(U_NR_clock_gettime, U_CLOCK_BOOTTIME,
+                    (long)(uintptr_t)&bt, 0, 0, 0, 0) == 0) {
+        int64_t btime = (int64_t)rt.tv_sec - (int64_t)bt.tv_sec;
+        if (btime > 0 && btime <= VPROC_STAT_BTIME_MAX) {
+            return (uint64_t)btime;
+        }
+    }
+    return VPROC_STAT_BTIME_FALLBACK;
+}
+
+/* Append "<busy> 0 0 <idle> 0 0 0 0 0 0\n": exactly 10 numeric fields, all
+ * non-idle time reported as user (honest busy-vs-idle only). */
+static void vproc_stat_append_record(char *out, size_t cap, size_t *pos,
+                                     uint64_t busy, uint64_t idle) {
+    buf_append_u64(out, cap, pos, busy);
+    buf_append_str(out, cap, pos, " 0 0 ");
+    buf_append_u64(out, cap, pos, idle);
+    buf_append_str(out, cap, pos, " 0 0 0 0 0 0\n");
+}
+
+/* Byte bounds of one synthesized line given the saturated numbers above:
+ *   aggregate: "cpu  " + <sum_busy:14> + " 0 0 " + <sum_idle:14> + " 0 0 0 0 0 0\n"
+ *   per core : "cpu" + <2 digits> + " " + <busy:12> + " 0 0 " + <idle:12> + " 0 0 0 0 0 0\n"
+ *   tail     : k_stat_tail_pre + <btime:11> + k_stat_tail_post */
+#define VPROC_STAT_AGG_LINE_MAX \
+    (5U + VPROC_STAT_SUM_DIGITS + 5U + VPROC_STAT_SUM_DIGITS + 14U)
+#define VPROC_STAT_CORE_LINE_MAX \
+    (3U + 2U + 1U + VPROC_STAT_NUM_DIGITS + 5U + VPROC_STAT_NUM_DIGITS + 14U)
+#define VPROC_STAT_TAIL_MAX \
+    ((sizeof(k_stat_tail_pre) - 1U) + 11U + (sizeof(k_stat_tail_post) - 1U))
+#define VPROC_STAT_SIZE_MAX \
+    (VPROC_STAT_AGG_LINE_MAX + 64U * VPROC_STAT_CORE_LINE_MAX + VPROC_STAT_TAIL_MAX)
+
+/* Proves the 64-core worst case fits the 4096-byte scratch misc buffer. */
+_Static_assert(VPROC_STAT_SIZE_MAX <= sizeof(((ulexec_scratch_t *)0)->misc),
+               "synth_proc_stat worst case must fit ulexec_scratch_t.misc");
+
+/* I/O-free arithmetic UPPER BOUND of synthesized /proc/stat for any ncpus <= 64
+ * (feeds st_size via vproc_synth_size). Numbers are saturated in
+ * synth_proc_stat(), so 12 digits per core and 14 digits per aggregate sum
+ * (64 * 999,999,999,999) are hard bounds. A 20-digit bound would not fit:
+ * 64 * 65 + 64 + 84 = 4368 B > 4096 B. */
 static size_t measure_proc_stat_size(void) {
     int ncpus = detect_cpu_count();
-    size_t total = (sizeof(k_stat_hdr) - 1U) + (sizeof(k_stat_tail) - 1U);
+    size_t total = VPROC_STAT_AGG_LINE_MAX + VPROC_STAT_TAIL_MAX;
     for (int i = 0; i < ncpus; i++) {
-        size_t digits = (i >= 10) ? 2U : 1U;
-        total += 3U + digits + (sizeof(k_stat_cpu_rest) - 1U);
+        total += VPROC_STAT_CORE_LINE_MAX;
     }
     return total;
 }
@@ -1368,16 +1689,114 @@ static __attribute__((noinline)) long synth_proc_stat(int flags) {
 
     char  *out = sc->misc;
     size_t cap = sizeof(sc->misc);
-    size_t pos = 0;
     int    ncpus = detect_cpu_count();
+    if (ncpus > VPROC_STAT_MAX_CORES) {
+        ncpus = VPROC_STAT_MAX_CORES;
+    }
 
-    buf_append_bytes(out, cap, &pos, k_stat_hdr, sizeof(k_stat_hdr) - 1U);
+    /* Per-core (busy, idle) pairs are staged in path_a (1024 B) so the aggregate
+     * line can lead the output without a second pass over sysfs. */
+    uint64_t *cores = (uint64_t *)(void *)sc->path_a;
+    uint64_t total_j = vproc_stat_total_jiffies();
+    uint64_t now_ms = vproc_stat_mono_us() / 1000ULL;
+    int      have_prev = s_stat_have_last;
+    uint64_t sum_busy = 0;
+    uint64_t sum_idle = 0;
+
+    /* Affinity of the calling thread, captured once: a core is poked only when
+     * the app already allows it (pinning / background cpusets are respected).
+     * sched_getaffinity returns the number of mask bytes written (> 0). */
+    uint8_t orig_mask[VPROC_STAT_AFFINITY_BYTES];
+    u_memset(orig_mask, 0, sizeof(orig_mask));
+    int orig_ok = 0;
+    if (!s_vproc_stat_poke_disabled &&
+        raw_syscall(U_NR_sched_getaffinity, 0, (long)sizeof(orig_mask),
+                    (long)(uintptr_t)orig_mask, 0, 0, 0) > 0) {
+        orig_ok = 1;
+    }
+
+    for (int i = 0; i < ncpus; i++) {
+        uint64_t idle_us = 0;
+        uint64_t busy_j = 0;
+        uint64_t idle_j = 0;
+        uint64_t core_total_j = total_j;
+
+        int rc = (s_vproc_cpuidle_disabled != 0U)
+                     ? -U_ENOENT : vproc_read_core_idle_us(i, &idle_us);
+        if (rc != 0) {
+            /* Tier 3: keep the last busy value and preserve busy_j + idle_j == total_j
+             * so returning to Tier 2 never overshoots s_stat_last_idle[i] by +busy_j. */
+            busy_j = s_stat_last_busy[i];
+            idle_j = (total_j > busy_j) ? (total_j - busy_j) : s_stat_last_idle[i];
+        } else {
+            /* NO_HZ_IDLE phantom-busy mitigation. The kernel updates
+             * cpuidle/state<S>/time only when the core EXITS idle (see
+             * vproc_stat_poke_core). A core whose counter is frozen since the
+             * previous read AND parked at scaling_min_freq under a
+             * utilization-driven governor (only idle cores sit there) certainly
+             * stayed idle for the whole window: report it IDLE (busy keeps its
+             * previous value, idle advances with total_j - busy_j) without
+             * touching it. Every other core carries a possibly stale counter,
+             * so poke it for a fresh flush when allowed; otherwise (rate limit,
+             * cpu not in the app's affinity set, getaffinity failed, poke
+             * rejected, no previous sample) fall back to: frozen+parked+trusted
+             * -> IDLE, plain formula otherwise (a pinned burn loop still shows
+             * 100%). */
+            int frozen = (have_prev && idle_us == s_stat_last_idle_us[i]) ? 1 : 0;
+            int stayed_idle = (frozen && vproc_core_freq_parked_at_min(i) &&
+                               vproc_core_governor_trusted(i)) ? 1 : 0;
+            int poked = 0;
+            if (!stayed_idle && orig_ok && vproc_mask_has_bit(orig_mask, i) &&
+                now_ms - s_stat_last_poke_ms[i] >= VPROC_STAT_POKE_MIN_MS) {
+                s_stat_last_poke_ms[i] = now_ms;
+                poked = vproc_stat_poke_core(i, orig_mask, &core_total_j, &idle_us);
+            }
+            if (!poked && stayed_idle) {
+                busy_j = s_stat_last_busy[i];
+                idle_j = (total_j > busy_j) ? (total_j - busy_j) : s_stat_last_idle[i];
+            } else {
+                idle_j = idle_us / VPROC_STAT_JIFFY_US;
+                busy_j = (core_total_j > idle_j) ? core_total_j - idle_j : 0;
+            }
+        }
+
+        /* Monotonic guards: readers (htop/top) must never see a decrease. */
+        if (busy_j < s_stat_last_busy[i]) {
+            busy_j = s_stat_last_busy[i];
+        }
+        if (idle_j < s_stat_last_idle[i]) {
+            idle_j = s_stat_last_idle[i];
+        }
+        /* Saturation that keeps measure_proc_stat_size() a hard upper bound. */
+        if (busy_j > VPROC_STAT_NUM_MAX) {
+            busy_j = VPROC_STAT_NUM_MAX;
+        }
+        if (idle_j > VPROC_STAT_NUM_MAX) {
+            idle_j = VPROC_STAT_NUM_MAX;
+        }
+        s_stat_last_busy[i]    = busy_j;
+        s_stat_last_idle[i]    = idle_j;
+        s_stat_last_idle_us[i] = idle_us;
+        cores[2U * (size_t)i]       = busy_j;
+        cores[2U * (size_t)i + 1U]  = idle_j;
+        sum_busy += busy_j;
+        sum_idle += idle_j;
+    }
+    s_stat_have_last = 1;
+
+    size_t pos = 0;
+    buf_append_str(out, cap, &pos, "cpu  ");
+    vproc_stat_append_record(out, cap, &pos, sum_busy, sum_idle);
     for (int i = 0; i < ncpus; i++) {
         buf_append_str(out, cap, &pos, "cpu");
         buf_append_u64(out, cap, &pos, (uint64_t)i);
-        buf_append_bytes(out, cap, &pos, k_stat_cpu_rest, sizeof(k_stat_cpu_rest) - 1U);
+        buf_append_bytes(out, cap, &pos, " ", 1);
+        vproc_stat_append_record(out, cap, &pos, cores[2U * (size_t)i],
+                                 cores[2U * (size_t)i + 1U]);
     }
-    buf_append_bytes(out, cap, &pos, k_stat_tail, sizeof(k_stat_tail) - 1U);
+    buf_append_bytes(out, cap, &pos, k_stat_tail_pre, sizeof(k_stat_tail_pre) - 1U);
+    buf_append_u64(out, cap, &pos, vproc_stat_btime());
+    buf_append_bytes(out, cap, &pos, k_stat_tail_post, sizeof(k_stat_tail_post) - 1U);
 
     long fd = create_memfd_with_content("stat", out, pos, flags);
     ulexec_release_scratch(sc);
@@ -3639,6 +4058,65 @@ long vproc_register_tracked_fd(long fd, vproc_kind_t kind, int is_opath,
 }
 
 static __attribute__((noinline))
+long vproc_track_stat_fd(long fd, int flags) {
+    /* Place synthesized /proc/stat memfd into the already-trapped lseek band
+     * [ULEXEC_CG_FD_BASE..ULEXEC_CG_FD_END] so readers that keep one FD open
+     * and call lseek(fd, 0, SEEK_SET) + read() (e.g. GNU procps-ng top) get a
+     * fresh snapshot on every rewind with zero extra BPF instructions.
+     * Fail-safe: if the band or slot table is full, keep the valid memfd. */
+    if (fd < 0 || (flags & U_O_PATH)) {
+        return fd;
+    }
+    int cloexec = (flags & U_O_CLOEXEC) ? 1 : 0;
+    long rfd = vproc_relocate_cg_fd(fd, cloexec);
+    if (rfd < (long)ULEXEC_CG_FD_BASE || rfd > (long)ULEXEC_CG_FD_END) {
+        vproc_reap_stale_cg_dirs();
+        rfd = vproc_relocate_cg_fd(rfd, cloexec);
+    }
+    if (rfd < (long)ULEXEC_CG_FD_BASE || rfd > (long)ULEXEC_CG_FD_END) {
+        return rfd;
+    }
+    vproc_stat_t st;
+    if (raw_syscall(U_NR_fstat, rfd, (long)(uintptr_t)&st, 0, 0, 0, 0) < 0) {
+        return rfd;
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int slot = -1;
+        uint64_t saved_mask;
+        u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
+        for (int i = 0; i < VPROC_CG_DIR_SLOTS; i++) {
+            if (g_vproc_cg_dirs[i].in_use && g_vproc_cg_dirs[i].fd == (int)rfd) {
+                slot = i;
+                break;
+            }
+            if (slot < 0 && !g_vproc_cg_dirs[i].in_use) {
+                slot = i;
+            }
+        }
+        if (slot >= 0) {
+            if (!g_vproc_cg_dirs[slot].in_use) {
+                g_vproc_cg_count++;
+            }
+            g_vproc_cg_dirs[slot].in_use      = 1;
+            g_vproc_cg_dirs[slot].fd          = (int)rfd;
+            g_vproc_cg_dirs[slot].is_opath    = 0;
+            g_vproc_cg_dirs[slot].is_writable = 0;
+            g_vproc_cg_dirs[slot].seekable    = 1;
+            g_vproc_cg_dirs[slot].kind        = VPROC_PROC_STAT;
+            g_vproc_cg_dirs[slot].st_dev      = st.st_dev;
+            g_vproc_cg_dirs[slot].st_ino      = st.st_ino;
+            g_vproc_cg_dirs[slot].pos         = 0;
+        }
+        u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+        if (slot >= 0 || attempt > 0) {
+            break;
+        }
+        vproc_reap_stale_cg_dirs();
+    }
+    return rfd;
+}
+
+static __attribute__((noinline))
 long vproc_alloc_virtual_dirfd(vproc_kind_t kind, int flags) {
     /* Create a benign isolated virtual dirfd (never host /sys/fs/cgroup or rootfs!)
      * and track fd -> kind so openat(dfd, ...), fstat(dfd), getdents64(dfd), lseek(dfd)
@@ -3932,7 +4410,7 @@ long vproc_try_open(const char *vpath, int flags) {
     char buf[64];
     switch (kind) {
     case VPROC_PROC_STAT:
-        return synth_proc_stat(flags);
+        return vproc_track_stat_fd(synth_proc_stat(flags), flags);
     case VPROC_PROC_UPTIME: {
         size_t n = format_proc_uptime(buf, sizeof(buf));
         return create_memfd_with_content("uptime", buf, n, flags);
@@ -4060,6 +4538,9 @@ long vproc_try_stat(const char *vpath, void *statbuf) {
         vproc_fill_dev_full_stat(statbuf);
         return 0;
     }
+    if (kind == VPROC_PROC_STAT) {
+        return -U_ENOENT;
+    }
 
     if (kind == VPROC_PROC_BUS_PCI_DEVICES) {
         vproc_fill_stat(statbuf, 0x70000000ULL + (uint64_t)kind, 0, 0U);
@@ -4168,6 +4649,9 @@ long vproc_try_statx(const char *vpath, unsigned int mask, void *statxbuf) {
     if (kind == VPROC_DEV_FULL) {
         vproc_fill_dev_full_statx(statxbuf, mask);
         return 0;
+    }
+    if (kind == VPROC_PROC_STAT) {
+        return -U_ENOENT;
     }
 
     if (kind == VPROC_PROC_BUS_PCI_DEVICES) {
@@ -5020,6 +5504,9 @@ long vproc_try_fstat(int fd, void *statbuf) {
         vproc_fill_dev_full_stat(statbuf);
         return 0;
     }
+    if (kind == VPROC_PROC_STAT) {
+        return -U_ENOENT;
+    }
     if (vproc_is_host_virtual_dir(kind)) {
         const char *vp = vproc_cg_dir_vpath_str(kind);
         if (vp && raw_syscall(U_NR_newfstatat, U_AT_FDCWD,
@@ -5043,6 +5530,9 @@ long vproc_try_fstatx(int fd, unsigned int mask, void *statxbuf) {
     if (kind == VPROC_DEV_FULL) {
         vproc_fill_dev_full_statx(statxbuf, mask);
         return 0;
+    }
+    if (kind == VPROC_PROC_STAT) {
+        return -U_ENOENT;
     }
     if (vproc_is_host_virtual_dir(kind)) {
         const char *vp = vproc_cg_dir_vpath_str(kind);
@@ -5337,7 +5827,7 @@ long vproc_try_getdents64(int fd, void *dirp, size_t count) {
     if (is_opath) {
         return -U_EBADF;
     }
-    if (kind == VPROC_DEV_FULL) {
+    if (kind == VPROC_DEV_FULL || kind == VPROC_PROC_STAT) {
         return -U_ENOTDIR;
     }
     if (!dirp) {
@@ -5426,7 +5916,7 @@ long vproc_try_getdents(int fd, void *dirp, size_t count) {
     if (is_opath) {
         return -U_EBADF;
     }
-    if (kind == VPROC_DEV_FULL) {
+    if (kind == VPROC_DEV_FULL || kind == VPROC_PROC_STAT) {
         return -U_ENOTDIR;
     }
     if (!dirp) {
@@ -5526,6 +6016,40 @@ int64_t vproc_try_lseek(int fd, int64_t offset, int whence) {
         return -U_EBADF;
     }
     if (kind == VPROC_DEV_FULL) {
+        return vproc_fd_lseek_raw(fd, offset, whence);
+    }
+    if (kind == VPROC_PROC_STAT) {
+        if (whence == U_SEEK_SET && offset == 0) {
+            long fd_flags = raw_syscall(U_NR_fcntl, (long)fd, U_F_GETFD, 0, 0, 0, 0);
+            long fl_flags = raw_syscall(U_NR_fcntl, (long)fd, U_F_GETFL, 0, 0, 0, 0);
+            int cloexec = (fd_flags >= 0 && (fd_flags & 1L /* FD_CLOEXEC */)) ? 1 : 0;
+            int sflags = (cloexec ? U_O_CLOEXEC : 0) |
+                         ((fl_flags >= 0 && (fl_flags & U_O_NONBLOCK)) ? U_O_NONBLOCK : 0);
+            long nfd = synth_proc_stat(sflags);
+            if (nfd >= 0) {
+                long dr = (nfd == (long)fd)
+                          ? nfd
+                          : raw_syscall(U_NR_dup3, nfd, (long)fd,
+                                        cloexec ? (long)U_O_CLOEXEC : 0L, 0, 0, 0);
+                if (nfd != (long)fd) {
+                    raw_syscall(U_NR_close, nfd, 0, 0, 0, 0, 0);
+                }
+                if (dr >= 0) {
+                    vproc_stat_t nst;
+                    if (raw_syscall(U_NR_fstat, (long)fd, (long)(uintptr_t)&nst, 0, 0, 0, 0) == 0) {
+                        uint64_t saved_mask;
+                        u_pid_spin_lock_sig(&g_vproc_cg_lock, &saved_mask);
+                        if (g_vproc_cg_dirs[slot].in_use && g_vproc_cg_dirs[slot].fd == fd) {
+                            g_vproc_cg_dirs[slot].st_dev = nst.st_dev;
+                            g_vproc_cg_dirs[slot].st_ino = nst.st_ino;
+                            g_vproc_cg_dirs[slot].pos    = 0;
+                        }
+                        u_pid_spin_unlock_sig(&g_vproc_cg_lock, saved_mask);
+                    }
+                    return 0;
+                }
+            }
+        }
         return vproc_fd_lseek_raw(fd, offset, whence);
     }
 
