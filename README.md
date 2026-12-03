@@ -16,6 +16,9 @@ Fast, rootless Linux containers on Android/Termux and unprivileged Linux — **w
 - **Built-in OverlayFS & hardlinks:** `--upper` writable CoW layers, `--ephemeral` disposable sandboxes, `/sdcard` `noexec` execution, and `.uphl_store` hardlink emulation.
 - **Drop-in `uproot-distro` UX:** One-command rootfs setup, non-root `--user`, or reuse existing `proot-distro` containers via `--from-proot-distro`.
 
+> [!CAUTION]
+> **Early experimental software & not a security sandbox:** `uProot` is still early/experimental and has only been hardware-tested on a few devices. Like PRoot, `-0` is a userspace fake root (never real Android root, always bounded by Android's unprivileged app sandbox), **not** a hard VM or isolation boundary — processes run in-process and share Termux/host user permissions, so do not run untrusted code or expose public-facing services alongside sensitive `$HOME` or `/sdcard` data.
+
 ## Quick Start
 
 > **Fresh Termux (F-Droid / GitHub build):** No extra `pkg install` is needed for prebuilt `install.sh`, `uproot-distro`, or the default benchmark (`curl`, `tar`, `gzip`, `xz`, `awk` are already preinstalled). **`termux-setup-storage` is NOT required** (only optional if you want to bind `-b /sdcard:/sdcard`).
