@@ -76,6 +76,23 @@ curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproo
 | **stat 16K** | `36.9ms` | `96.5ms` | `161ms` | `96.5ms` | `4991ms` |
 | **open 16K** | `76.5ms` | `142ms` | `248ms` | `147ms` | `5622ms` |
 
+### Xiaomi Redmi 10C (`Snapdragon 680`, Linux `4.19.157`, Alpine)
+
+| Workload | Host | uProot | `--upper` | PRoot |
+|---|---:|---:|---:|---:|
+| **Boot x10** | - | `104ms` | `107ms` | `374ms` |
+| **Spawn x80** | `917ms` | `200ms` | `266ms` | `592ms` |
+| **VFS 1K** | `184ms` | `250ms` | `354ms` | `1305ms` |
+| **Tree x3** | `40.7ms` | `59.7ms` | `90.7ms` | `287ms` |
+| **I/O 16MB** | `89.1ms` | `261ms` | `297ms` | `273ms` |
+
+| Syscall (`--syscall`) | Host | uProot | `no-fast` | `--upper` | PRoot |
+|---|---:|---:|---:|---:|---:|
+| **uid 100K** | `22.7ms` | `3.3ms` | `940ms` | `3.3ms` | `3664ms` |
+| **cwd 16K** | `9.8ms` | `1.6ms` | `154ms` | `3.6ms` | `1276ms` |
+| **stat 16K** | `31.0ms` | `68.7ms` | `235ms` | `74.9ms` | `1825ms` |
+| **open 16K** | `55.1ms` | `96.2ms` | `300ms` | `107ms` | `1575ms` |
+
 ### Samsung Galaxy Note10+ (`Exynos 9825`, Android 12, Linux `4.14.113`, Debian 13)
 
 | Workload | Host | uProot | `--upper` | PRoot |
@@ -97,7 +114,7 @@ curl -fsSL https://raw.githubusercontent.com/wahyuzero/uproot/main/scripts/uproo
 
 | Target | Page Size | Status |
 |---|---|---|
-| **Android 6–14 (`Linux 3.5–6.1`, `aarch64`)** | `4 KB` | Live-tested (`4.14.113` & `5.10.209`) |
+| **Android 6–14 (`Linux 3.5–6.1`, `aarch64`)** | `4 KB` | Live-tested (`4.14.113`, `4.19.157`, & `5.10.209` — Exynos, Snapdragon, MediaTek) |
 | **Android 15–16 (`Linux 6.6–6.12+`)** | `4 KB` / `16 KB` | Implemented (`16 KB` device check pending) |
 | **Linux Desktop / Server (`x86_64`, `aarch64`, `armv7l`)** | `4 KB`–`64 KB` | CI-tested (`x86_64`) & live (`aarch64`) |
 
