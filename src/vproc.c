@@ -3119,21 +3119,28 @@ int vproc_resolve_other_pid_info_ex(
     }
 
     size_t raw_len = 0U;
+    size_t after_arg0 = 0U;
     int cr = vproc_read_proc_cmdline(host_pid, sc->path_a, sizeof(sc->path_a), &raw_len);
     if (cr < 0) {
         ulexec_release_scratch(sc);
         return cr;
     }
     if (raw_len == 0U) {
-        ulexec_release_scratch(sc);
-        return 0;
+        if (!exe_is_uproot) {
+            ulexec_release_scratch(sc);
+            return 0;
+        }
+        if (out_is_uproot) {
+            *out_is_uproot = 1;
+        }
+        goto try_meta_file;
     }
 
     size_t pos = 0U;
     const char *arg0 = NULL, *arg1 = NULL, *arg2 = NULL;
     size_t l0 = 0U, l1 = 0U, l2 = 0U;
     int has0 = vproc_cmdline_next_arg(sc->path_a, raw_len, &pos, &arg0, &l0);
-    size_t after_arg0 = pos;
+    after_arg0 = pos;
     int has1 = vproc_cmdline_next_arg(sc->path_a, raw_len, &pos, &arg1, &l1);
     int has2 = vproc_cmdline_next_arg(sc->path_a, raw_len, &pos, &arg2, &l2);
     size_t arg3_off = pos;
@@ -3205,7 +3212,9 @@ int vproc_resolve_other_pid_info_ex(
     }
 
     /* Priority 2: <shm_dir>/.proc_<pid> validated by starttime (+ up to 4 ppid hops
-     * while host exe and cmdline match, covering untrapped clone(SIGCHLD) forks). */
+     * while host exe and cmdline match, covering untrapped clone(SIGCHLD) forks and
+     * In-Place uexecve() processes whose original kernel [stack] was unmapped). */
+try_meta_file:;
     uint64_t cur_start = 0ULL;
     int32_t  cur_ppid  = 0;
     if (vproc_read_pid_stat(host_pid, &cur_start, &cur_ppid) == 0) {
@@ -3283,6 +3292,10 @@ int vproc_resolve_other_pid_info_ex(
     }
 
     /* Priority 3 (standalone CLI fallback): strip ./uproot flags (-r/-w/-b/-k/-e/...). */
+    if (raw_len == 0U) {
+        ulexec_release_scratch(sc);
+        return 0;
+    }
     size_t scan = after_arg0;
     size_t cmd_off = raw_len;
     const char *first_arg = NULL;

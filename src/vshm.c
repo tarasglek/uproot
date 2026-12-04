@@ -2335,3 +2335,26 @@ long vshm_semtimedop_time64(long semid, long sops, long nsops, long timeout64_pt
 long vshm_semop(long semid, long sops, long nsops) {
     return vshm_semtimedop(semid, sops, nsops, 0);
 }
+
+int vshm_collect_internal_vmas(ulexec_vma_range_t *out, int cap) {
+    if (!out || cap <= 0) {
+        return 0;
+    }
+    int n = 0;
+    size_t pg = g_state.page_size ? g_state.page_size : 4096U;
+    vshm_shm_table_t *stbl = g_shm_tbl;
+    if (stbl != NULL && n < cap) {
+        size_t sz = (sizeof(vshm_shm_table_t) + pg - 1U) & ~(pg - 1U);
+        out[n].start = (uintptr_t)stbl;
+        out[n].end   = (uintptr_t)stbl + sz;
+        n++;
+    }
+    vshm_sem_table_t *mtbl = g_sem_tbl;
+    if (mtbl != NULL && n < cap) {
+        size_t sz = (sizeof(vshm_sem_table_t) + pg - 1U) & ~(pg - 1U);
+        out[n].start = (uintptr_t)mtbl;
+        out[n].end   = (uintptr_t)mtbl + sz;
+        n++;
+    }
+    return n;
+}

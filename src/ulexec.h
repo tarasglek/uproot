@@ -132,9 +132,9 @@ _Static_assert(offsetof(ulexec_config_t, upper_dir) == ULEXEC_CONFIG_V2_SIZE, "u
 
 /* Scratch buffer slot for async-signal-safe, tiny-stack SIGSYS handling. */
 typedef struct __attribute__((aligned(8))) {
-    volatile int in_use;
-    int          _pad;
-    char         path_a[4096];
+    volatile int      in_use;
+    volatile uint32_t owner_pid;
+    char              path_a[4096];
     char         path_b[4096];
     char         path_c[4096];
     char         misc[4096];
@@ -194,6 +194,8 @@ typedef struct {
     int             is_go_guest;        /* 1 if main guest ELF is a Go binary (skip svc patch) */
     int             fast_svc_active;    /* 1 if >=1 AArch64 svc #0 site patched in this process */
     volatile uint32_t clone_vm_shared;  /* 1 if clone(CLONE_VM|!CLONE_THREAD) shares .bss across PIDs */
+    volatile uint32_t vfork_active;     /* >0 while a CLONE_VFORK|CLONE_VM child shares .bss */
+    uintptr_t       initial_brk;        /* kernel brk(0) captured at ulexec startup */
     uint64_t        mem_limit;          /* bytes from _TDOCKER_MEM_LIMIT (0 = unlimited) */
     uint64_t        nano_cpus;          /* nanocpus from _TDOCKER_NANO_CPUS (0 = unlimited) */
     uint64_t        pids_limit;         /* max pids from _TDOCKER_PIDS_LIMIT (0 = unlimited) */
@@ -341,6 +343,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_getsockopt              209
 #define U_NR_sendmsg                 211
 #define U_NR_recvmsg                 212
+#define U_NR_brk                     214
 #define U_NR_munmap                  215
 #define U_NR_clone                   220
 #define U_NR_execve                  221
@@ -392,6 +395,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_mmap                    9
 #define U_NR_mprotect                10
 #define U_NR_munmap                  11
+#define U_NR_brk                     12
 #define U_NR_rt_sigaction            13
 #define U_NR_rt_sigprocmask          14
 #define U_NR_rt_sigreturn            15
@@ -591,6 +595,7 @@ extern volatile uint8_t g_sud_selector;
 #define U_NR_mkdir                   39
 #define U_NR_rmdir                   40
 #define U_NR_dup                     41
+#define U_NR_brk                     45
 #define U_NR_umount2                 52
 #define U_NR_ioctl                   54
 #define U_NR_fcntl                   55
@@ -1372,28 +1377,40 @@ void   u_sync_icache(uintptr_t start, uintptr_t end);
 /* Lock-free scratch pool for SIGSYS handler. */
 ulexec_scratch_t *ulexec_acquire_scratch(void);
 void              ulexec_release_scratch(ulexec_scratch_t *s);
+void              ulexec_reap_scratch_for_pid(uint32_t pid);
 
 /* =========================================================================
  * Module 2: elf_loader.c (Userspace ARM64 ELF64 Loader)
  * ========================================================================= */
 typedef struct {
-    uint64_t entry;      /* final entry PC (interp entry if PT_INTERP, else exe entry) */
-    uint64_t exe_entry;  /* main executable entry (for AT_ENTRY) */
-    uint64_t phdr_addr;  /* virtual address of main exe phdr table (AT_PHDR) */
-    uint64_t phent;      /* AT_PHENT */
-    uint64_t phnum;      /* AT_PHNUM */
-    uint64_t interp_base;/* base of PT_INTERP loader, or 0 if static (AT_BASE) */
+    uintptr_t start;
+    uintptr_t end;
+} ulexec_vma_range_t;
+
+typedef struct {
+    uint64_t  entry;      /* final entry PC (interp entry if PT_INTERP, else exe entry) */
+    uint64_t  exe_entry;  /* main executable entry (for AT_ENTRY) */
+    uint64_t  phdr_addr;  /* virtual address of main exe phdr table (AT_PHDR) */
+    uint64_t  phent;      /* AT_PHENT */
+    uint64_t  phnum;      /* AT_PHNUM */
+    uint64_t  interp_base;/* base of PT_INTERP loader, or 0 if static (AT_BASE) */
+    uintptr_t exe_map_start;
+    uintptr_t exe_map_end;
+    uintptr_t interp_map_start;
+    uintptr_t interp_map_end;
+    uintptr_t stack_start;
+    uintptr_t stack_end;
 } ulexec_elf_loaded_t;
 
 int elf_load_guest(const char *host_path, ulexec_elf_loaded_t *out);
 int elf_load_guest_fd(int exec_fd, ulexec_elf_loaded_t *out);
 int elf_build_guest_stack(
-    const ulexec_elf_loaded_t *loaded,
-    int                        guest_argc,
-    char *const               *guest_argv,
-    char *const               *guest_envp,
-    const char                *execfn,
-    void                     **out_sp
+    ulexec_elf_loaded_t *loaded,
+    int                  guest_argc,
+    char *const         *guest_argv,
+    char *const         *guest_envp,
+    const char          *execfn,
+    void               **out_sp
 );
 
 /* Multi-arch statfs / statfs64 ABI structs (shared by vproc.c & sigsys.c). */
@@ -1737,6 +1754,7 @@ int  vshm_has_attachments(void);
 int  vshm_collect_lock_fds(unsigned int first, unsigned int last,
                            unsigned int *out_fds, int cap);
 void vshm_on_execve_cleanup(void);
+int  vshm_collect_internal_vmas(ulexec_vma_range_t *out, int cap);
 
 /* =========================================================================
  * Module 6: vnet.c (Virtual Network, Port Remap, DNS Remap & AF_UNIX 108B)
@@ -1772,6 +1790,7 @@ int  vnet_try_close_fd(int fd, long *out_ret);
 void vnet_on_fd_close(int fd);
 void vnet_on_fd_dup(int oldfd, int newfd);
 void vnet_on_fd_close_range(unsigned int first, unsigned int last);
+int  vnet_collect_internal_vmas(ulexec_vma_range_t *out, int cap);
 
 /* =========================================================================
  * Module 7: seccomp_bpf.c, sigsys.c, svc_patch.c & main.c
@@ -1790,6 +1809,7 @@ void vown_clear(uint64_t dev, uint64_t ino);
 int  seccomp_install_bpf(void);
 int  seccomp_detect_and_install(void);
 void ulexec_main(uintptr_t *initial_sp) __attribute__((noreturn));
+void ulexec_build_execfn_vpath(const char *raw, char *out, size_t out_sz);
 
 #if defined(__aarch64__)
 #define SVC_MAX_EXEC_RANGES 16U
@@ -1826,6 +1846,7 @@ void   svc_patch_cache_save(int fd, const void *record_buf_4k,
 int    svc_patch_ctx_finalize(svc_patch_ctx_t *ctx);
 void  *svc_alloc_nearby_veneer(uintptr_t target_start, uintptr_t target_end, size_t page_size);
 long   svc_patch_mmap_exec(long addr, size_t len, long prot, long flags, int fd, uint64_t off);
+void   svc_patch_reset_execve(void);
 #endif
 
 #endif /* TDOCKER_ULEXEC_H */

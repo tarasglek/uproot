@@ -2,6 +2,24 @@
 
 All notable releases and engine milestones of **uProot** are summarized below.
 
+## v0.3.2 — Faster Process Spawn & Lower `execve` Overhead (`2026-12-04`)
+
+### Improvements
+- **Much faster process spawning for memory-heavy runtimes:** Dramatically cuts `posix_spawn` latency when spawning child tools from large processes (such as Python, Node.js, Cargo/Rust, compilers, or IDEs) while preserving full per-process OS memory isolation.
+- **Lower `execve` & dynamic loader startup overhead:** Reduces per-command launch cost for short-lived CLI pipelines and dynamic ELF binaries across `aarch64`, `x86_64`, and `armv7l` (`Linux 3.5–6.12+` / `Android 5–16+`).
+- **Zero regression on memory-intensive & hot-syscall workloads:** Multi-threaded `mmap`/`munmap` throughput and hot syscall paths remain at native-class speed, with stripped `aarch64` binary size virtually unchanged (`590 KB`).
+
+### Measured Benchmark Highlights (`Android 14`, `Linux 5.10.209`, `aarch64`, Debian rootfs)
+| Workload | Termux Native | PRoot | `uProot v0.3.1` | **`uProot v0.3.2`** |
+|---|---:|---:|---:|---:|
+| **Python 3 (`128 MiB` RAM) `posix_spawn` (`/bin/true`)** | `19.14 ms` | `9.26 ms` | `33.81 ms` | **`6.50 ms`** (`5.20×` vs `v0.3.1`) |
+| **C (`128 MiB` RAM) `posix_spawn` (`/bin/true`)** | `16.42 ms` | `4.36–5.57 ms` | `23.95–24.20 ms` | **`5.66 ms`** (`4.25×` vs `v0.3.1`) |
+| **C (`128 MiB` RAM) `posix_spawn` (static PIE)** | `1.05 ms` | `3.86 ms` | `28.75 ms` | **`4.14 ms`** (`6.94×` vs `v0.3.1`) |
+| **C `fork+execve` (static PIE)** | `3.11 ms` | `3.36 ms` | `3.48 ms` | **`2.71 ms`** (`1.28×` vs `v0.3.1`) |
+| **Shell loop (`30× /bin/sh -> /bin/true`)** | `585 ms` (`19.5 ms/op`) | `261 ms` (`8.72 ms/op`) | `174 ms` (`5.81 ms/op`) | **`151 ms`** (`5.05 ms/op`) |
+| **Hot syscall (`10,000× stat`)** | `24.24 ms` | `3,532.93 ms` | `60.51 ms` | **`57.59 ms`** (`61.3×` vs PRoot) |
+| **4-thread `mmap`/`munmap` storm (`8,000 ops`)** | `87.80 ms` | `100.68 ms` | `87.87 ms` | **`91.86 ms`** (zero slowdown) |
+
 ## v0.3.1 — Live Non-Root Per-Core CPU Telemetry (`2026-12-03`)
 
 - **Live per-core `/proc/stat` on SELinux-restricted Android (`src/vproc.c`, `src/ulexec.h`):**

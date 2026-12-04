@@ -5500,3 +5500,18 @@ void vnet_unlink_unix_shadow(const char *host_path) {
         vnet_cleanup_shadow_file(short_path);
     }
 }
+
+int vnet_collect_internal_vmas(ulexec_vma_range_t *out, int cap) {
+    if (!out || cap <= 0) {
+        return 0;
+    }
+    vnet_shm_table_t *tbl = g_vnet_shm_tbl;
+    if (!tbl) {
+        return 0;
+    }
+    size_t pg = g_state.page_size ? g_state.page_size : 4096U;
+    size_t map_sz = (sizeof(vnet_shm_table_t) + pg - 1U) & ~(pg - 1U);
+    out[0].start = (uintptr_t)tbl;
+    out[0].end   = (uintptr_t)tbl + map_sz;
+    return 1;
+}

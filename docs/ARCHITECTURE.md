@@ -6,9 +6,9 @@
 
 # uProot Architecture
 
-**Release:** `v0.3.0` (`ABI v3`, `ulexec_config_t = 19,036 B`)  
+**Release:** `v0.3.2` (`ABI v3`, `ulexec_config_t = 19,036 B`)  
 **License:** Mozilla Public License 2.0 ([`LICENSE`](../LICENSE))  
-**Scope:** Standalone freestanding userspace syscall & rootfs virtualization runtime ([`src/`](../src/Makefile), `20` files, `44,835` total lines).
+**Scope:** Standalone freestanding userspace syscall & rootfs virtualization runtime ([`src/`](../src/Makefile)).
 
 ---
 
@@ -110,6 +110,7 @@ Guest FDs below `632` never pay `close()` or `lseek()` syscall traps; internal r
 - **VFS, Path Cache & OverlayFS ([`src/vfs.c`](../src/vfs.c), [`src/vfs_cache.c`](../src/vfs_cache.c)):** Lockless-fast `.bss` CWD, 32-entry mount, prefix, and opaque caches (zero `fstat`/`mmap` startup tax); `root_fd`/`upper_fd` relative traversal bypassing host parent directory + SELinux AVC walks; full `openat2(2)` `RESOLVE_*` flag emulation; per-mount `.uphl_store/.uphl_<16hex>` shared-inode hardlinks with `DT_LNK -> DT_REG` fixup and `inotify` masking; and CoW OverlayFS (`--upper`) with dynamic dir slabs (up to 4,096 open dirs) and 255-byte `NAME_MAX` whiteouts.
 - **Credentials, Signals & Scratch Pool ([`src/sigsys.c`](../src/sigsys.c), [`src/util.c`](../src/util.c)):** Cross-process `MAP_SHARED` `.vown.bin` ownership table, temporary `0700`/`0555` parent DAC handling in fake-root (`-0`), virtual `S_ISUID`/`S_ISGID` + `AT_SECURE`, `capget`/`capset`/`PR_SET_KEEPCAPS`, async-signal-safe `128`-slot (`16 KB` each) scratch pool, and `AT_MINSIGSTKSZ` forwarding.
 - **Procfs, Sysfs, Devtmpfs & Cgroups ([`src/vproc.c`](../src/vproc.c)):** Try-Host-First resolution with virtual fallbacks for `/dev`, `/dev/pts`, `/dev/full`, `/sys`, empty PCI views, `/proc/self/{exe,maps,status,auxv,cgroup,mountinfo}`, cross-PID `/proc/<pid>/*` sanitization, read-only cgroups (`[648..679]`), and unlinked temp reopen fallbacks on SELinux-restricted kernels.
+- **Process Spawn & ELF Loader ([`src/sigsys.c`](../src/sigsys.c), [`src/elf_loader.c`](../src/elf_loader.c)):** Preserves strict per-process OS address-space isolation while providing fast `posix_spawn` handling, streamlined guest `execve` transitions, and cached dynamic-linker startup across `aarch64`, `x86_64`, and `armv7l` (`Linux 3.5–6.12+`).
 - **Networking & Terminal I/O ([`src/vnet.c`](../src/vnet.c)):** Loopback IPv4/IPv6 remapping, DNS redirect, `AF_UNIX` >108B shadow sockets, `SCM_CREDENTIALS` virtual UID/GID rewriting, `AF_NETLINK` `RTM_GETLINK` synthesis (`[680..695]`), `SIOCGIF*` ioctl proxying, and `TCGETS2`/`TCSETS*2` ↔ `TCGETS`/`TCSETS*` translation.
 
 ---
@@ -135,5 +136,16 @@ Measured on `Linux 5.10.209` (`aarch64`, pinned Cortex-A75 @ 2.0 GHz, Alpine roo
 | `OPENCLOSE_16K` | `--upper` | `257.84 ms` | **`150.54 ms`** | **4.92×** vs initial OverlayFS baseline (1.71 GHz) |
 | `STAT_16K_DEEP8` | `--upper` | `321.19 ms` | **`243.88 ms`** | **6.90×** vs initial OverlayFS baseline (1.71 GHz) |
 | Debian `update-ca-certificates --fresh` | `--upper` | `4,117.4 ms` | **`4,116.0 ms`** | `1.36×` vs initial baseline, byte-identical output |
+
+### `v0.3.2` Process Spawn & Hot-Path Comparison (`Android 14`, `Linux 5.10.209`, `aarch64`, Debian)
+| Workload | Termux Native | PRoot | `uProot v0.3.1` | **`uProot v0.3.2`** |
+|---|---:|---:|---:|---:|
+| **Python 3 (`128 MiB`) `posix_spawn` (`/bin/true`)** | `19.14 ms` | `9.26 ms` | `33.81 ms` | **`6.50 ms`** (`5.20×` vs `v0.3.1`) |
+| **C (`128 MiB`) `posix_spawn` (`/bin/true`)** | `16.42 ms` | `4.36–5.57 ms` | `23.95–24.20 ms` | **`5.66 ms`** (`4.25×` vs `v0.3.1`) |
+| **C (`128 MiB`) `posix_spawn` (static PIE)** | `1.05 ms` | `3.86 ms` | `28.75 ms` | **`4.14 ms`** (`6.94×` vs `v0.3.1`) |
+| **C `fork+execve` (static PIE)** | `3.11 ms` | `3.36 ms` | `3.48 ms` | **`2.71 ms`** (`1.28×` vs `v0.3.1`) |
+| **Shell loop (`30× /bin/sh -> /bin/true`)** | `585 ms` | `261 ms` | `174 ms` | **`151 ms`** (`1.73×` vs PRoot) |
+| **Hot syscall (`10,000× stat`)** | `24.24 ms` | `3,532.93 ms` | `60.51 ms` | **`57.59 ms`** (`61.3×` vs PRoot) |
+| **4-thread `mmap`/`munmap` storm (`8,000 ops`)** | `87.80 ms` | `100.68 ms` | `87.87 ms` | **`91.86 ms`** (no regression) |
 
 See [`CHANGELOG.md`](../CHANGELOG.md) for release notes, [Tested Environments](TESTED.md) for device & workload matrices, [Roadmap](ROADMAP.md) for upcoming milestones, and [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) for automated 3-arch build & smoke checks.

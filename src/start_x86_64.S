@@ -56,7 +56,16 @@ raw_clone_trampoline:
     testq   %rax, %rax
     jnz     1f
     /* Child thread (rax==0, rsp==child_frame):
-     * Restore guest uc_sigmask (frame[14] @ 112(%rsp)) via SYS_rt_sigprocmask (14)
+     * Optional vfork altstack switch (frame[15] @ 120(%rsp)) via SYS_sigaltstack (131)
+     * so CLONE_VFORK|CLONE_VM children never clobber parent's live sigaltstack! */
+    movq    120(%rsp), %rdi
+    testq   %rdi, %rdi
+    jz      2f
+    xorq    %rsi, %rsi
+    movq    $131, %rax         /* __NR_sigaltstack */
+    syscall
+2:
+    /* Restore guest uc_sigmask (frame[14] @ 112(%rsp)) via SYS_rt_sigprocmask (14)
      * before restoring guest GPRs and resuming guest RIP with rax==0. */
     movq    $14, %rax
     movq    $2, %rdi           /* SIG_SETMASK */

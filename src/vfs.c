@@ -6301,7 +6301,8 @@ static __attribute__((noinline)) void ovl_mfd_reap_fork_unlocked(void) {
     if (u_atomic_load32_acq(&g_ovl_mfd_pin_count) == 0U) {
         return;
     }
-    if (u_atomic_load32_acq(&g_state.clone_vm_shared) != 0U) {
+    if (u_atomic_load32_acq(&g_state.clone_vm_shared) != 0U ||
+        u_atomic_load32_acq(&g_state.vfork_active) != 0U) {
         return;
     }
     uint32_t cur_pid = u_host_pid();

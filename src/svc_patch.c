@@ -1714,4 +1714,8 @@ passthrough:
     return raw_syscall(U_NR_mmap, addr, (long)len, prot, flags, fd, (long)off);
 }
 
+void svc_patch_reset_execve(void) {
+    u_atomic_store32_rel(&s_dyn_veneers, 0U);
+}
+
 #endif /* __aarch64__ */

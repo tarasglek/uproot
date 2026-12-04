@@ -61,7 +61,16 @@ raw_clone_trampoline:
     cmp     r0, #0
     bne     1f
     /* Child thread (r0==0, sp==child_frame, 72-byte frame):
-     * Restore guest uc_sigmask (frame[15..16] @ [sp, #60]) via ARM EABI
+     * Optional vfork altstack switch (frame[17] @ [sp, #68]) via SYS_sigaltstack (186)
+     * so CLONE_VFORK|CLONE_VM children never clobber parent's live sigaltstack! */
+    ldr     r0, [sp, #68]
+    cmp     r0, #0
+    beq     2f
+    mov     r1, #0
+    mov     r7, #186            /* __NR_sigaltstack */
+    svc     #0
+2:
+    /* Restore guest uc_sigmask (frame[15..16] @ [sp, #60]) via ARM EABI
      * SYS_rt_sigprocmask (175) before restoring guest regs & resuming guest PC. */
     mov     r0, #2              /* SIG_SETMASK */
     add     r1, sp, #60         /* &frame[15] = guest uc_sigmask */

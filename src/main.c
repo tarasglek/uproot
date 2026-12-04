@@ -598,13 +598,13 @@ static int uproot_is_nonempty_file(const char *path) {
 
 static void uproot_print_version(void) {
 #if defined(__aarch64__)
-    static const char k_ver[] = "uProot 0.3.1 (ABI v3, aarch64, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.2 (ABI v3, aarch64, MPL-2.0)\n";
 #elif defined(__x86_64__)
-    static const char k_ver[] = "uProot 0.3.1 (ABI v3, x86_64, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.2 (ABI v3, x86_64, MPL-2.0)\n";
 #elif defined(__arm__)
-    static const char k_ver[] = "uProot 0.3.1 (ABI v3, armv7l, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.2 (ABI v3, armv7l, MPL-2.0)\n";
 #else
-    static const char k_ver[] = "uProot 0.3.1 (ABI v3, linux, MPL-2.0)\n";
+    static const char k_ver[] = "uProot 0.3.2 (ABI v3, linux, MPL-2.0)\n";
 #endif
     write_stdout_str(k_ver);
     raw_syscall(U_NR_exit_group, 0, 0, 0, 0, 0, 0);
@@ -1453,7 +1453,7 @@ static void read_config_from_fd(int fd) {
 
 /* Lexically normalize an invoked path (without resolving symlinks) into an
  * absolute virtual path starting with '/' for AT_EXECFN. */
-static void build_execfn_vpath(const char *raw, char *out, size_t out_sz) {
+void ulexec_build_execfn_vpath(const char *raw, char *out, size_t out_sz) {
     if (!out || out_sz < 2U) {
         return;
     }
@@ -1546,7 +1546,8 @@ void ulexec_main(uintptr_t *initial_sp) {
     uintptr_t *auxv = (uintptr_t *)(ep + 1);
 
     /* Extract host auxv entries (AT_PAGESZ, AT_HWCAP, AT_HWCAP2, AT_SYSINFO_EHDR, AT_MINSIGSTKSZ). */
-    g_state.page_size = 4096U;
+    g_state.page_size   = 4096U;
+    g_state.initial_brk = (uintptr_t)raw_syscall(U_NR_brk, 0, 0, 0, 0, 0, 0);
     for (uintptr_t *av = auxv; av[0] != 0; av += 2) {
         if (av[0] == (uintptr_t)U_AT_PAGESZ && av[1] >= 4096U) {
             g_state.page_size = (size_t)av[1];
@@ -1979,8 +1980,8 @@ void ulexec_main(uintptr_t *initial_sp) {
         /* Preserve un-canonicalized invoked path (before symlink / shebang resolution)
          * for AT_EXECFN so symlink-dispatching tools (Python venv, busybox, etc.) see
          * the invoked path while /proc/self/exe sees canonical guest_exe_vpath. */
-        build_execfn_vpath(guest_vpath, g_state.guest_execfn_vpath,
-                           sizeof(g_state.guest_execfn_vpath));
+        ulexec_build_execfn_vpath(guest_vpath, g_state.guest_execfn_vpath,
+                                  sizeof(g_state.guest_execfn_vpath));
 
         int rr = vfs_resolve_at(U_AT_FDCWD, guest_vpath,
                                 VFS_FOLLOW_FINAL | VFS_KEEP_UPHL_VPATH,
@@ -2142,8 +2143,8 @@ void ulexec_main(uintptr_t *initial_sp) {
 
     if (resolved_from_chain) {
         if (execfn_env != NULL && execfn_env[0] != '\0') {
-            build_execfn_vpath(execfn_env, g_state.guest_execfn_vpath,
-                               sizeof(g_state.guest_execfn_vpath));
+            ulexec_build_execfn_vpath(execfn_env, g_state.guest_execfn_vpath,
+                                      sizeof(g_state.guest_execfn_vpath));
         }
         if (g_state.guest_execfn_vpath[0] == '\0' &&
             exec_fd < 0 && guest_argc > 0 && guest_argv[0] != NULL &&
@@ -2163,8 +2164,8 @@ void ulexec_main(uintptr_t *initial_sp) {
                                    chk_host, sizeof(chk_host),
                                    chk_vpath, sizeof(chk_vpath)) == 0 &&
                     u_strcmp(chk_vpath, norm_vpath) == 0) {
-                    build_execfn_vpath(guest_argv[0], g_state.guest_execfn_vpath,
-                                       sizeof(g_state.guest_execfn_vpath));
+                    ulexec_build_execfn_vpath(guest_argv[0], g_state.guest_execfn_vpath,
+                                              sizeof(g_state.guest_execfn_vpath));
                 }
             }
         }

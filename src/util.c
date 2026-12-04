@@ -60,7 +60,8 @@ void u_pid_spin_lock_sig(volatile uint32_t *lock, uint64_t *saved_mask) {
          * steal if the owner PID is dead (-ESRCH) or after a bounded timeout
          * (preserving COW fork safety if fork() later inherits clone_vm_shared). */
         if (cur != my_pid) {
-            if (u_atomic_load32_acq(&g_state.clone_vm_shared) == 0U) {
+            if (u_atomic_load32_acq(&g_state.clone_vm_shared) == 0U &&
+                u_atomic_load32_acq(&g_state.vfork_active) == 0U) {
                 if (u_atomic_cas32(lock, cur, my_pid) == cur) {
                     return;
                 }
@@ -150,6 +151,11 @@ ulexec_scratch_t *ulexec_acquire_scratch(void) {
     for (;;) {
         for (size_t i = 0; i < ULEXEC_SCRATCH_SLOTS; i++) {
             if (u_atomic_xchg_acq(&g_scratch_pool[i].in_use, 1) == 0) {
+                if (u_atomic_load32_acq(&g_state.vfork_active) != 0U) {
+                    u_atomic_store32_rel(&g_scratch_pool[i].owner_pid, u_host_pid());
+                } else {
+                    g_scratch_pool[i].owner_pid = 0U;
+                }
                 return &g_scratch_pool[i];
             }
         }
@@ -164,7 +170,21 @@ ulexec_scratch_t *ulexec_acquire_scratch(void) {
 
 void ulexec_release_scratch(ulexec_scratch_t *s) {
     if (s != NULL) {
+        s->owner_pid = 0U;
         u_atomic_store_rel(&s->in_use, 0);
+    }
+}
+
+void ulexec_reap_scratch_for_pid(uint32_t pid) {
+    if (pid == 0U) {
+        return;
+    }
+    for (size_t i = 0; i < ULEXEC_SCRATCH_SLOTS; i++) {
+        if (g_scratch_pool[i].in_use != 0 &&
+            u_atomic_load32_acq(&g_scratch_pool[i].owner_pid) == pid) {
+            u_atomic_store32_rel(&g_scratch_pool[i].owner_pid, 0U);
+            u_atomic_store_rel(&g_scratch_pool[i].in_use, 0);
+        }
     }
 }
 

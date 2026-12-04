@@ -326,7 +326,8 @@ void vfs_cache_disable_cwd(void) {
 }
 
 int vfs_cache_get_cwd(char *out_vpath, size_t out_sz, int clamp_outside) {
-    if (u_atomic_load32_acq(&g_cwd.disabled) != 0U) {
+    if (u_atomic_load32_acq(&g_cwd.disabled) != 0U ||
+        u_atomic_load32_acq(&g_state.vfork_active) != 0U) {
         return -1;
     }
     uint32_t cur_gen = u_atomic_load32_acq(&g_cwd_gen);
