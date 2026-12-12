@@ -149,6 +149,25 @@ jobs:
           sh -n scripts/uproot-bench
           bash -n scripts/uproot-distro
 
+          # -p PORT:/abs/path.sock serves an IPv4 TCP bind on a host Unix socket;
+          # a leftover socket file (closed listener) does not block a re-bind.
+          d=$(mktemp -d); export S=$d/s
+          timeout 10 python3 - <<'PY'
+          import os, socket, subprocess
+          s = os.environ['S']
+          code = '''import socket
+          x=socket.socket(); x.bind(('127.0.0.1',8000)); x.listen(); x.close()  # close+re-bind
+          l=socket.socket(); l.bind(('127.0.0.1',8000)); l.listen(); print(1)
+          c,a=l.accept(); assert a==c.getpeername() and a[0]=='127.0.0.1'
+          assert c.getsockname()==('127.0.0.1',8000); c.sendall(b'ok')'''
+          cmd=['./uproot','-r','/','-p','8000:'+s,'/usr/bin/python3','-uc',code]
+          p=subprocess.Popen(cmd,stdout=subprocess.PIPE); assert p.stdout.readline()
+          assert os.stat(s).st_mode & 0o777 == 0o600  # owner-only socket file
+          c=socket.socket(socket.AF_UNIX); c.connect(s)
+          assert c.recv(2,socket.MSG_WAITALL)==b'ok' and p.wait()==0
+          PY
+          rm -rf "$d"
+
           mkdir -p /tmp/alpine-x86_64 /tmp/ovl_ci /tmp/ci_prefix
           curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz" \
             -o /tmp/alpine-minirootfs-3.21.3-x86_64.tar.gz

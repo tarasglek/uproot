@@ -93,7 +93,8 @@
 
 typedef struct {
     uint16_t guest_port;
-    uint16_t host_port;
+    uint16_t host_port;  /* numeric rule; 0 for Unix rules */
+    char     path[108];  /* host AF_UNIX path; empty = numeric rule */
 } ulexec_port_map_t;
 
 /* Historical note: uProot's ulexec core began as an experimental freestanding

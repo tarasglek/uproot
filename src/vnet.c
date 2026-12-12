@@ -1736,7 +1736,8 @@ static uint16_t vnet_map_port(uint16_t orig_port, uint16_t off, int *out_remappe
         np = ULEXEC_MAX_PORT_MAPS;
     }
     for (uint32_t i = 0U; i < np; i++) {
-        if (g_state.port_maps[i].guest_port == orig_port) {
+        if (g_state.port_maps[i].guest_port == orig_port &&
+            g_state.port_maps[i].path[0] == '\0') {
             *out_remapped = 1;
             return g_state.port_maps[i].host_port;
         }
@@ -1755,7 +1756,8 @@ static int vnet_unmap_port_rule(uint16_t host_port, uint16_t *out_guest) {
         np = ULEXEC_MAX_PORT_MAPS;
     }
     for (uint32_t i = 0U; i < np; i++) {
-        if (g_state.port_maps[i].host_port == host_port) {
+        if (g_state.port_maps[i].path[0] == '\0' &&
+            g_state.port_maps[i].host_port == host_port) {
             *out_guest = g_state.port_maps[i].guest_port;
             return 1;
         }
@@ -3384,7 +3386,156 @@ static __attribute__((noinline)) long vnet_icmp_try_recvmsg(
     return ((flags & U_MSG_TRUNC) != 0L) ? (r + 20L) : (long)off;
 }
 
+/* ---- -p PORT:/abs/path.sock: serve guest IPv4 TCP binds on a host Unix socket ----
+ * bind(AF_INET, PORT) on a TCP stream socket is replaced by a bound AF_UNIX stream
+ * socket (dup3 over the same fd). The guest keeps seeing 127.0.0.1:PORT. Sockets are
+ * identified by their raw Unix local pathname (never by fd number), so dup, fork and
+ * fd reuse need no bookkeeping. A socket file already at the path is replaced
+ * (see vnet_unix_map_bind). Never falls back to TCP. */
+#define U_SO_DOMAIN          39L
+#define U_SO_COOKIE          57L
+#define U_ENOTCONN           107L
+#define U_IPPROTO_TCP        6L
+#define U_TCP_NODELAY        1L
+#define U_VNET_UNIX_PEER_BASE 32768U
+
+static const ulexec_port_map_t *vnet_unix_map_for_port(uint16_t port) {
+    uint32_t np = g_state.port_map_count;
+    if (np > ULEXEC_MAX_PORT_MAPS) {
+        np = ULEXEC_MAX_PORT_MAPS;
+    }
+    for (uint32_t i = 0U; i < np; i++) {
+        if (g_state.port_maps[i].path[0] != '\0' && g_state.port_maps[i].guest_port == port) {
+            return &g_state.port_maps[i];
+        }
+    }
+    return NULL;
+}
+
+static int vnet_has_unix_maps(void) {
+    uint32_t np = g_state.port_map_count;
+    if (np > ULEXEC_MAX_PORT_MAPS) {
+        np = ULEXEC_MAX_PORT_MAPS;
+    }
+    for (uint32_t i = 0U; i < np; i++) {
+        if (g_state.port_maps[i].path[0] != '\0') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* If fd's raw local address is a mapped Unix path, return its guest port, else 0. */
+static uint16_t vnet_unix_map_port_of_fd(int fd) {
+    if (!vnet_has_unix_maps()) {
+        return 0U;
+    }
+    u_sockaddr_un_t sun;
+    uint32_t sl = (uint32_t)sizeof(sun);
+    u_memset(&sun, 0, sizeof(sun));
+    if (raw_syscall(U_NR_getsockname, fd, (long)(uintptr_t)&sun, (long)(uintptr_t)&sl, 0, 0, 0) != 0 ||
+        sun.sun_family != (uint16_t)U_AF_UNIX || sl <= 3U || sun.sun_path[0] != '/') {
+        return 0U;
+    }
+    sun.sun_path[sizeof(sun.sun_path) - 1U] = '\0';
+    uint32_t np = g_state.port_map_count;
+    if (np > ULEXEC_MAX_PORT_MAPS) {
+        np = ULEXEC_MAX_PORT_MAPS;
+    }
+    for (uint32_t i = 0U; i < np; i++) {
+        if (g_state.port_maps[i].path[0] != '\0' &&
+            u_strcmp(g_state.port_maps[i].path, sun.sun_path) == 0) {
+            return g_state.port_maps[i].guest_port;
+        }
+    }
+    return 0U;
+}
+
+/* Write 127.0.0.1:port into the guest buffer honouring its capacity; report full size. */
+static void vnet_put_loopback_in(long addr, long addrlen_ptr, uint16_t port) {
+    if (addr == 0 || addrlen_ptr == 0) {
+        return;
+    }
+    uint32_t cap = 0U;
+    u_memcpy(&cap, (const void *)(uintptr_t)addrlen_ptr, sizeof(cap));
+    u_sockaddr_in_t sin;
+    u_memset(&sin, 0, sizeof(sin));
+    sin.sin_family = (uint16_t)U_AF_INET;
+    sin.sin_port   = vnet_bswap16(port);
+    sin.sin_addr   = U_LOOPBACK_IP_BE;
+    u_memcpy((void *)(uintptr_t)addr, &sin, cap < sizeof(sin) ? cap : sizeof(sin));
+    uint32_t len = (uint32_t)sizeof(sin);
+    u_memcpy((void *)(uintptr_t)addrlen_ptr, &len, sizeof(len));
+}
+
+/* Stable synthetic peer port for an accepted connection (from its socket cookie). */
+static uint16_t vnet_unix_peer_port(int fd) {
+    uint64_t cookie = 0U;
+    uint32_t cl = (uint32_t)sizeof(cookie);
+    if (raw_syscall(U_NR_getsockopt, fd, U_SOL_SOCKET, U_SO_COOKIE,
+                    (long)(uintptr_t)&cookie, (long)(uintptr_t)&cl, 0) != 0) {
+        cookie = (uint64_t)(uint32_t)fd;
+    }
+    return (uint16_t)(U_VNET_UNIX_PEER_BASE + (uint32_t)(cookie % 28232U));
+}
+
+/* Replace the unbound TCP socket `fd` with a bound AF_UNIX socket at map->path.
+ * A socket file already at the path is unlinked and bound over, as a closed TCP
+ * port is free again: servers that close and re-bind (deno serve --watch) and
+ * restarts after a crash need it. Nothing checks whether a listener still owns
+ * it: one owner per path, as with a supervisor that starts one instance (a
+ * second instance takes the path over and the first stops receiving
+ * connections). Anything that is not a socket keeps bind failing.
+ * The file is created 0600 (owner only): bind takes the mode of the socket's
+ * own inode, so it is set before bind and reset to 0777 after it, leaving
+ * fstat on the guest's "TCP" fd as it would be. */
+static long vnet_unix_map_bind(int fd, const ulexec_port_map_t *map) {
+    long fl  = raw_syscall(U_NR_fcntl, fd, U_F_GETFL, 0, 0, 0, 0);
+    long fdf = raw_syscall(U_NR_fcntl, fd, U_F_GETFD, 0, 0, 0, 0);
+    if (fl < 0) {
+        return fl;
+    }
+    long nfd = raw_syscall(U_NR_socket, (long)U_AF_UNIX,
+                           U_SOCK_STREAM | U_SOCK_CLOEXEC |
+                           ((fl & U_O_NONBLOCK) ? U_SOCK_NONBLOCK : 0L), 0, 0, 0, 0);
+    if (nfd < 0) {
+        return nfd;
+    }
+    u_sockaddr_un_t sun;
+    u_memset(&sun, 0, sizeof(sun));
+    sun.sun_family = (uint16_t)U_AF_UNIX;
+    size_t pl = u_strlen(map->path);
+    u_memcpy(sun.sun_path, map->path, pl);
+    long sl = (long)(2U + pl + 1U);
+    raw_syscall(U_NR_fchmod, nfd, 0600, 0, 0, 0, 0);
+    long r = raw_syscall(U_NR_bind, nfd, (long)(uintptr_t)&sun, sl, 0, 0, 0);
+    if (r == -98L /* EADDRINUSE */) {
+        struct u_stat st;
+        long sr = raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)map->path,
+                              (long)(uintptr_t)&st, U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        if ((sr == 0 && (st.st_mode & 0170000U) == 0140000U /* S_IFSOCK */ &&
+             raw_syscall(U_NR_unlinkat, U_AT_FDCWD, (long)(uintptr_t)map->path, 0, 0, 0, 0) == 0) ||
+            sr == -(long)U_ENOENT) {
+            r = raw_syscall(U_NR_bind, nfd, (long)(uintptr_t)&sun, sl, 0, 0, 0);
+        }
+    }
+    raw_syscall(U_NR_fchmod, nfd, 0777, 0, 0, 0, 0);
+    if (r == 0) {
+        r = raw_syscall(U_NR_dup3, nfd, fd,
+                        (fdf >= 0 && (fdf & U_FD_CLOEXEC)) ? (long)U_O_CLOEXEC : 0L, 0, 0, 0);
+        if (r == (long)fd) {
+            r = 0;
+        }
+    }
+    raw_syscall(U_NR_close, nfd, 0, 0, 0, 0, 0);
+    return r;
+}
+
 long vnet_setsockopt(int fd, int level, int optname, long optval, int optlen) {
+    if (level == (int)U_IPPROTO_TCP && optname == (int)U_TCP_NODELAY &&
+        vnet_unix_map_port_of_fd(fd) != 0U) {
+        return 0; /* AF_UNIX has no Nagle; the app believes this is TCP */
+    }
     long ret = raw_syscall(U_NR_setsockopt, (long)fd, (long)level, (long)optname,
                            optval, (long)optlen, 0);
     if (ret == 0 && level == (int)U_IPPROTO_IPV6 && optname == (int)U_IPV6_V6ONLY &&
@@ -4134,6 +4285,20 @@ long vnet_bind(int fd, long addr, long addrlen) {
             if (!all_zero && !vnet_is_in6_loopback(a6)) {
                 return -U_EADDRNOTAVAIL;
             }
+        }
+    }
+
+    if (fam == U_AF_INET && addrlen >= (long)sizeof(u_sockaddr_in_t) && vnet_has_unix_maps()) {
+        u_sockaddr_in_t req;
+        u_memcpy(&req, (const void *)(uintptr_t)addr, sizeof(req));
+        const ulexec_port_map_t *um = vnet_unix_map_for_port(vnet_bswap16(req.sin_port));
+        int dom = 0;
+        uint32_t dl = (uint32_t)sizeof(dom);
+        if (um != NULL && vnet_get_sock_type(fd) == (int)U_SOCK_STREAM &&
+            raw_syscall(U_NR_getsockopt, fd, U_SOL_SOCKET, U_SO_DOMAIN,
+                        (long)(uintptr_t)&dom, (long)(uintptr_t)&dl, 0) == 0 &&
+            dom == (int)U_AF_INET) {
+            return vnet_unix_map_bind(fd, um);
         }
     }
 
@@ -5716,6 +5881,14 @@ static void vnet_unremap_peer_addr(int fd, long addr, uint32_t *io_alen, uint32_
 }
 
 long vnet_accept4(int fd, long addr, long addrlen_ptr, long flags) {
+    uint16_t uport = vnet_unix_map_port_of_fd(fd);
+    if (uport != 0U) {
+        long ucfd = raw_syscall(U_NR_accept4, fd, 0, 0, flags, 0, 0);
+        if (ucfd >= 0) {
+            vnet_put_loopback_in(addr, addrlen_ptr, vnet_unix_peer_port((int)ucfd));
+        }
+        return ucfd;
+    }
     uint32_t buf_cap = 0U;
     if (addr != 0 && addrlen_ptr != 0) {
         u_memcpy(&buf_cap, (const void *)(uintptr_t)addrlen_ptr, sizeof(buf_cap));
@@ -5753,6 +5926,11 @@ long vnet_accept4(int fd, long addr, long addrlen_ptr, long flags) {
 }
 
 long vnet_getsockname(int fd, long addr, long addrlen_ptr) {
+    uint16_t uport = vnet_unix_map_port_of_fd(fd);
+    if (uport != 0U) {
+        vnet_put_loopback_in(addr, addrlen_ptr, uport);
+        return 0;
+    }
     uint32_t buf_cap = 0;
     if (addrlen_ptr != 0) {
         u_memcpy(&buf_cap, (const void *)(uintptr_t)addrlen_ptr, sizeof(buf_cap));
@@ -5780,6 +5958,18 @@ long vnet_getsockname(int fd, long addr, long addrlen_ptr) {
 }
 
 long vnet_getpeername(int fd, long addr, long addrlen_ptr) {
+    uint16_t uport = vnet_unix_map_port_of_fd(fd);
+    if (uport != 0U) {
+        u_sockaddr_un_t pun;
+        uint32_t pl = (uint32_t)sizeof(pun);
+        long pr = raw_syscall(U_NR_getpeername, fd, (long)(uintptr_t)&pun,
+                              (long)(uintptr_t)&pl, 0, 0, 0);
+        if (pr < 0) {
+            return pr; /* e.g. ENOTCONN on the listener */
+        }
+        vnet_put_loopback_in(addr, addrlen_ptr, vnet_unix_peer_port(fd));
+        return 0;
+    }
     uint32_t buf_cap = 0;
     if (addrlen_ptr != 0) {
         u_memcpy(&buf_cap, (const void *)(uintptr_t)addrlen_ptr, sizeof(buf_cap));

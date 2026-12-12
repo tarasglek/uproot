@@ -856,6 +856,16 @@ int seccomp_install_bpf(void) {
                                       U_OFF_ARG2_LO, 26U /* IPV6_V6ONLY */);
     }
 
+    /* -p PORT:/abs/path.sock: TCP_NODELAY on the Unix-backed socket must not fail. */
+    for (uint32_t pi = 0U; pi < g_state.port_map_count && pi < ULEXEC_MAX_PORT_MAPS; pi++) {
+        if (g_state.port_maps[pi].path[0] != '\0') {
+            bpf_err |= bpf_emit_nr_two_eq(insns, &n, SECCOMP_MAX_INSNS, U_NR_setsockopt,
+                                          U_OFF_ARG1_LO, 6U /* IPPROTO_TCP */,
+                                          U_OFF_ARG2_LO, 1U /* TCP_NODELAY */);
+            break;
+        }
+    }
+
     if (want_v6only) {
         /* Non-root ICMPv6/raw ping & IPv6 dual-stack: trap setsockopt for SOL_RAW(255) /
          * IPPROTO_ICMPV6(58) (even after dup2/xmove_fd!) OR IPV6_V6ONLY while

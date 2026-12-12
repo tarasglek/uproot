@@ -5733,6 +5733,7 @@ static __attribute__((noinline)) long handle_execve(
         sigsys_check_pid_ns_adopt();
     }
     ulexec_scratch_t *sc = ulexec_acquire_scratch();
+    ulexec_scratch_t *sc_pmap = NULL; /* -p rules env: too big for the SIGSYS stack */
     if (!sc) {
         return -U_ENOMEM;
     }
@@ -6552,24 +6553,32 @@ static __attribute__((noinline)) long handle_execve(
         new_envp[ei++] = uts_env;
     }
 
-    char pmap_env[224];
+    char *pmap_env = NULL;
     if (g_state.port_map_count > 0U) {
+        sc_pmap = ulexec_acquire_scratch();
+        pmap_env = sc_pmap->misc;
         size_t pos = pmap_plen;
         u_memcpy(pmap_env, ULEXEC_ENV_PORT_MAP, pmap_plen);
         uint32_t np = g_state.port_map_count;
         if (np > ULEXEC_MAX_PORT_MAPS) {
             np = ULEXEC_MAX_PORT_MAPS;
         }
-        for (uint32_t pi = 0U; pi < np && pos + 14U < sizeof(pmap_env); pi++) {
+        for (uint32_t pi = 0U; pi < np && pos + 14U + u_strlen(g_state.port_maps[pi].path) < sizeof(sc_pmap->misc); pi++) {
             if (pi > 0U) {
                 pmap_env[pos++] = ',';
             }
-            u_fmt_uint(g_state.port_maps[pi].guest_port, pmap_env + pos, sizeof(pmap_env) - pos);
+            u_fmt_uint(g_state.port_maps[pi].guest_port, pmap_env + pos, sizeof(sc_pmap->misc) - pos);
             pos += u_strlen(pmap_env + pos);
-            if (pos + 2U < sizeof(pmap_env)) {
+            if (pos + 2U < sizeof(sc_pmap->misc)) {
                 pmap_env[pos++] = ':';
-                u_fmt_uint(g_state.port_maps[pi].host_port, pmap_env + pos, sizeof(pmap_env) - pos);
-                pos += u_strlen(pmap_env + pos);
+                if (g_state.port_maps[pi].path[0] != '\0') {
+                    size_t pl = u_strlen(g_state.port_maps[pi].path);
+                    u_memcpy(pmap_env + pos, g_state.port_maps[pi].path, pl);
+                    pos += pl;
+                } else {
+                    u_fmt_uint(g_state.port_maps[pi].host_port, pmap_env + pos, sizeof(sc_pmap->misc) - pos);
+                    pos += u_strlen(pmap_env + pos);
+                }
             }
         }
         pmap_env[pos] = '\0';
@@ -6805,6 +6814,7 @@ static __attribute__((noinline)) long handle_execve(
     }
 
 out_release:
+    ulexec_release_scratch(sc_pmap);
     ulexec_release_scratch(sc);
     return ret;
 }
