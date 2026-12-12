@@ -37,6 +37,7 @@
 #define ULEXEC_FLAG_DAC_OVERRIDE    (1U << 14)
 #define ULEXEC_FLAG_HIDE_PROOT      (1U << 15)
 #define ULEXEC_FLAG_HOST_ABSTRACT   (1U << 16)
+#define ULEXEC_FLAG_HOST_VFS        (1U << 17) /* -r / with host paths: no path traps */
 
 #define ULEXEC_MAX_PATH         512
 #define ULEXEC_MAX_MOUNTS       32

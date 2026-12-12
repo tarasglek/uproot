@@ -638,6 +638,7 @@ static void uproot_print_help(void) {
         "      --keep-env                 Inherit host environment (filtered for safety)\n"
         "  -l, --link2symlink             Enable link2symlink emulation (default; --no-link2symlink)\n"
         "      --sysvipc                  Enable SysV IPC emulation (default; --no-sysvipc)\n"
+        "      --host-vfs                 With -r /: host paths, cwd and /dev/shm, no path translation\n"
         "      --kill-on-exit             Kill all guest child processes when main command exits\n"
         "  -H                             Hide .proot.* entries in directory listings\n"
         "  -L, --ashmem-memfd             Accepted for PRoot CLI compatibility\n"
@@ -2691,6 +2692,8 @@ static void uproot_setup_standalone(
 ) {
     const char *raw_rootfs      = NULL;
     const char *workdir         = "/";
+    int         workdir_set     = 0;
+    int         host_vfs        = 0;
     const char *custom_hostname = NULL;
     const char *raw_upper       = NULL;
     const char *raw_export_diff = NULL;
@@ -2781,6 +2784,9 @@ static void uproot_setup_standalone(
             } else if (u_strcmp(arg, "--no-sysvipc") == 0) {
                 use_sysvipc = 0;
                 i++;
+            } else if (u_strcmp(arg, "--host-vfs") == 0) {
+                host_vfs = 1;
+                i++;
             } else if (u_strcmp(arg, "--ashmem-memfd") == 0 ||
                        u_strcmp(arg, "--shm-helper") == 0) {
                 i++;
@@ -2852,7 +2858,7 @@ static void uproot_setup_standalone(
             } else if (uproot_match_long_val(arg, "--workdir", 9, argc, argv, &i, &val) ||
                        uproot_match_long_val(arg, "--cwd", 5, argc, argv, &i, &val) ||
                        uproot_match_long_val(arg, "--pwd", 5, argc, argv, &i, &val)) {
-                workdir = val;
+                workdir = val; workdir_set = 1;
             } else if (uproot_match_long_val(arg, "--bind", 6, argc, argv, &i, &val) ||
                        uproot_match_long_val(arg, "--mount", 7, argc, argv, &i, &val)) {
                 if (n_bind_specs < 64U) {
@@ -3046,7 +3052,7 @@ static void uproot_setup_standalone(
                 if (opt == 'r') {
                     raw_rootfs = val;
                 } else if (opt == 'w') {
-                    workdir = val;
+                    workdir = val; workdir_set = 1;
                 } else if (opt == 'b' || opt == 'm') {
                     if (n_bind_specs < 64U) {
                         bind_specs[n_bind_specs++] = val;
@@ -3160,6 +3166,27 @@ static void uproot_setup_standalone(
     if (n_lowers > 1U && !has_overlay) {
         u_die("uproot: multi-layer --lower requires --upper=<dir> or --ephemeral\n", 1);
     }
+    if (host_vfs) {
+        char rp[ULEXEC_MAX_PATH];
+        if (n_lowers != 1U || uproot_realpath(g_state.ovl_lowers[0], rp, sizeof(rp)) < 0 ||
+            rp[0] != '/' || rp[1] != '\0') {
+            u_die("uproot: --host-vfs requires -r /\n", 1);
+        }
+        if (has_overlay || n_bind_specs > 0U || fake_root || has_change_id || hide_proot ||
+            g_state.lmkd_fake_ram > 0ULL || g_state.lmkd_fake_cpus > 0U) {
+            u_die("uproot: --host-vfs cannot be combined with -b, --upper/--ephemeral, "
+                  "-0/-i, -H, --fake-ram or --fake-cpus\n", 1);
+        }
+        use_link2sym = 0; /* host link(2) works; nothing to emulate */
+        if (!workdir_set) {
+            static char host_cwd[ULEXEC_MAX_PATH];
+            if (raw_syscall(U_NR_getcwd, (long)(uintptr_t)host_cwd, (long)sizeof(host_cwd),
+                            0, 0, 0, 0) <= 0) {
+                u_die("uproot: --host-vfs: cannot get current directory; pass -w\n", 1);
+            }
+            workdir = host_cwd;
+        }
+    }
     g_state.ovl_lower_count = n_lowers;
     u_strcpy_safe(g_state.cfg.rootfs, sizeof(g_state.cfg.rootfs), g_state.ovl_lowers[0]);
     g_state.rootfs_len = g_state.ovl_lower_lens[0];
@@ -3200,6 +3227,9 @@ static void uproot_setup_standalone(
     u_strcpy_safe(g_state.cfg.workdir, sizeof(g_state.cfg.workdir), workdir);
     g_state.cfg.flags = ULEXEC_FLAG_VPROC | ULEXEC_FLAG_UNIX_REMAP |
                         ULEXEC_FLAG_AUTO_SUD | ULEXEC_FLAG_SUBREAPER;
+    if (host_vfs) {
+        g_state.cfg.flags |= ULEXEC_FLAG_HOST_VFS;
+    }
     if (use_link2sym) {
         g_state.cfg.flags |= ULEXEC_FLAG_LINK2SYM;
     }
@@ -3729,6 +3759,76 @@ void ulexec_build_execfn_vpath(const char *raw, char *out, size_t out_sz) {
         o += slen;
     }
     out[o] = '\0';
+}
+
+/* --host-vfs: /proc/self/{cmdline,environ} are read natively, so point the
+ * kernel's arg/env ranges at the guest strings on the freshly built guest
+ * stack (argv strings then envp strings, contiguous). PR_SET_MM_MAP needs no
+ * privilege (CONFIG_CHECKPOINT_RESTORE); other fields are passed unchanged
+ * from /proc/self/stat. Best effort: on failure /proc shows uProot's argv. */
+static void host_vfs_set_proc_args(uintptr_t guest_sp) {
+    const uintptr_t *tbl = (const uintptr_t *)guest_sp;
+    uintptr_t argc = tbl[0];
+    const uintptr_t *av = tbl + 1, *ev = av + argc + 1;
+    if (argc == 0U) {
+        return;
+    }
+    size_t envc = 0;
+    while (ev[envc] != 0U) {
+        envc++;
+    }
+    uint64_t arg_start = av[0];
+    uint64_t arg_end   = av[argc - 1] + u_strlen((const char *)av[argc - 1]) + 1U;
+    uint64_t env_start = envc ? ev[0] : arg_end;
+    uint64_t env_end   = envc ? ev[envc - 1] + u_strlen((const char *)ev[envc - 1]) + 1U : arg_end;
+
+    char buf[1024];
+    long fd = raw_syscall(U_NR_openat, U_AT_FDCWD, (long)(uintptr_t)"/proc/self/stat",
+                          U_O_RDONLY | U_O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) {
+        return;
+    }
+    long n = raw_syscall(U_NR_read, fd, (long)(uintptr_t)buf, (long)sizeof(buf) - 1, 0, 0, 0);
+    raw_syscall(U_NR_close, fd, 0, 0, 0, 0, 0);
+    if (n <= 0) {
+        return;
+    }
+    buf[n] = '\0';
+    /* Fields after the last ')': index 0 is field 3 (state). */
+    char *p = buf;
+    for (char *q = buf; *q != '\0'; q++) {
+        if (*q == ')') {
+            p = q + 1;
+        }
+    }
+    uint64_t f[52];
+    u_memset(f, 0, sizeof(f));
+    for (int k = 3; k <= 51 && *p != '\0'; k++) {
+        while (*p == ' ') {
+            p++;
+        }
+        uint64_t v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10U + (uint64_t)(*p - '0');
+            p++;
+        }
+        while (*p != ' ' && *p != '\0') {
+            p++; /* state letter or negative numbers: not needed */
+        }
+        f[k] = v;
+    }
+    struct {
+        uint64_t start_code, end_code, start_data, end_data, start_brk, brk, start_stack;
+        uint64_t arg_start, arg_end, env_start, env_end;
+        uint64_t *auxv;
+        uint32_t auxv_size, exe_fd;
+    } map = {
+        f[26], f[27], f[45], f[46], f[47],
+        (uint64_t)raw_syscall(U_NR_brk, 0, 0, 0, 0, 0, 0), f[28],
+        arg_start, arg_end, env_start, env_end, NULL, 0U, (uint32_t)-1,
+    };
+    raw_syscall(U_NR_prctl, 35L /* PR_SET_MM */, 14L /* PR_SET_MM_MAP */,
+                (long)(uintptr_t)&map, (long)sizeof(map), 0, 0);
 }
 
 void ulexec_main(uintptr_t *initial_sp) {
@@ -4615,6 +4715,10 @@ void ulexec_main(uintptr_t *initial_sp) {
         }
     } else {
         g_state.active_tier = ULEXEC_TIER_BPF;
+    }
+
+    if (g_state.cfg.flags & ULEXEC_FLAG_HOST_VFS) {
+        host_vfs_set_proc_args((uintptr_t)guest_sp);
     }
 
     /* 10. Transfer control cleanly to guest entry point (never returns). */

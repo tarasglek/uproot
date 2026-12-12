@@ -580,8 +580,24 @@ int seccomp_install_bpf(void) {
     size_t n_traps = 0;
     int bpf_err = 0;
 
-    bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, vfs_traps,
-                             sizeof(vfs_traps) / sizeof(vfs_traps[0]));
+    int host_vfs = (g_state.cfg.flags & ULEXEC_FLAG_HOST_VFS) ? 1 : 0;
+    if (host_vfs) {
+        /* --host-vfs: guest paths are host paths, so path syscalls run natively.
+         * exec stays trapped (uProot loads ELFs itself), readlink keeps
+         * /proc/self/exe pointing at the guest binary, and wait keeps
+         * cache/--max-procs/--pid1 bookkeeping. */
+        static const uint32_t host_vfs_traps[] = {
+            U_NR_execve, U_NR_execveat, U_NR_readlinkat, U_NR_wait4, U_NR_waitid,
+#if defined(__x86_64__) || defined(__arm__)
+            U_NR_readlink,
+#endif
+        };
+        bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, host_vfs_traps,
+                                 sizeof(host_vfs_traps) / sizeof(host_vfs_traps[0]));
+    } else {
+        bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, vfs_traps,
+                                 sizeof(vfs_traps) / sizeof(vfs_traps[0]));
+    }
     bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, polyfill_traps,
                              sizeof(polyfill_traps) / sizeof(polyfill_traps[0]));
 
@@ -612,11 +628,11 @@ int seccomp_install_bpf(void) {
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, vshm_traps,
                                  sizeof(vshm_traps) / sizeof(vshm_traps[0]));
     }
-    if (ovl_active || vproc_active || link2sym_active) {
+    if (!host_vfs && (ovl_active || vproc_active || link2sym_active)) {
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, ovl_traps,
                                  sizeof(ovl_traps) / sizeof(ovl_traps[0]));
     }
-    if (vproc_active) {
+    if (vproc_active && !host_vfs) {
         bpf_err |= add_trap_list(trap_nrs, &n_traps, SECCOMP_MAX_TRAPS, vproc_traps,
                                  sizeof(vproc_traps) / sizeof(vproc_traps[0]));
     }

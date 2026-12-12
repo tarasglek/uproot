@@ -157,6 +157,17 @@ jobs:
           ./uproot -r /tmp/alpine-x86_64 -i 0:0 --upper=/tmp/ovl_ci -- \
             sh -c 'id -u | grep -qx 0 && echo ci_ok > /etc/ci_probe && cat /etc/ci_probe'
           ./uproot -r /tmp/alpine-x86_64 -i 1000:1001 sh -c 'id -u; id -g' | tr '\n' ':' | grep -qx '1000:1001:'
+
+          # --host-vfs: host cwd, /proc/self/{exe,cmdline} name the guest, exec after cd, -w wins.
+          U="$PWD/uproot"; mkdir -p /tmp/hv
+          printf '#!/bin/sh\necho script\n' > /tmp/hv/s.sh && chmod +x /tmp/hv/s.sh
+          test "$(cd /tmp/hv && "$U" -r / --host-vfs -- /bin/pwd)" = /tmp/hv
+          test "$("$U" -r / --host-vfs -w / -- /bin/pwd)" = /
+          test "$("$U" -r / --host-vfs -- /usr/bin/readlink /proc/self/exe)" = "$(readlink -f /usr/bin/readlink)"
+          "$U" -r / --host-vfs -- /bin/sh -c 'exec /usr/bin/python3 -c "print(open(\"/proc/self/cmdline\").read().split(chr(0))[0])"' | grep -qx /usr/bin/python3
+          test "$("$U" -r / --host-vfs -- /bin/sh -c 'cd /tmp/hv && ./s.sh')" = script
+          ! "$U" -r / --host-vfs -0 -- /bin/true
+          ! "$U" -r /tmp/alpine-x86_64 --host-vfs -- /bin/true
           UPROOT_BIN="$PWD/uproot" ./scripts/uproot-bench --help >/dev/null
           UPROOT_BIN="$PWD/uproot" ./scripts/uproot-bench -r /tmp/alpine-x86_64
           UPROOT_BIN="$PWD/uproot" ./scripts/uproot-bench -r /tmp/alpine-x86_64 --syscall
