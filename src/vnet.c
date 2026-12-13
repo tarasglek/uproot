@@ -3489,13 +3489,10 @@ static int vnet_unix_pending_find(int fd) {
     return -1;
 }
 
-/* Record fd as bound to port under rule; 0 if the table is full. Entries whose
- * fd no longer holds the recorded socket are reused. */
-static int vnet_unix_pending_add(int fd, uint16_t port, uint16_t rule) {
-    uint64_t cookie = vnet_sock_cookie(fd);
-    if (cookie == 0U) {
-        return 0;
-    }
+/* Record that fd will hold the socket with this cookie, bound to port under
+ * rule. Returns the slot, or -1 if the table is full. Entries whose fd no
+ * longer holds the recorded socket are reused. */
+static int vnet_unix_pending_add(int fd, uint64_t cookie, uint16_t port, uint16_t rule) {
     for (uint32_t i = 0U; i < U_VNET_UNIX_PENDING; i++) {
         int cur = __atomic_load_n(&g_unix_pending[i].fd1, __ATOMIC_ACQUIRE);
         if (cur != 0 && cur != fd + 1 && vnet_sock_cookie(cur - 1) == g_unix_pending[i].cookie) {
@@ -3507,10 +3504,10 @@ static int vnet_unix_pending_add(int fd, uint16_t port, uint16_t rule) {
             g_unix_pending[i].port   = port;
             g_unix_pending[i].rule   = rule;
             __atomic_store_n(&g_unix_pending[i].fd1, fd + 1, __ATOMIC_RELEASE);
-            return 1;
+            return (int)i;
         }
     }
-    return 0;
+    return -1;
 }
 
 /* If fd's raw local address is a mapped Unix path, return its guest port, else 0. */
@@ -3628,8 +3625,9 @@ static long vnet_unix_bind_at(int ufd, const char *path) {
 
 /* Replace the unbound TCP socket `fd` with an AF_UNIX socket for the rule's
  * path (map->path, or <dir><port>.sock for a directory rule). The socket file
- * is created by listen() (vnet_unix_map_listen), or here when the pending
- * table is full. A non-socket at the path fails bind with EADDRINUSE now. */
+ * is created by listen() (vnet_unix_map_listen). A non-socket at the path
+ * fails bind with EADDRINUSE now. Nothing falls back: if the pending table is
+ * full bind fails with ENOBUFS, and on any failure fd is still the TCP socket. */
 static long vnet_unix_map_bind(int fd, const ulexec_port_map_t *map, uint16_t port) {
     char path[108];
     vnet_unix_map_path(map, port, path);
@@ -3649,20 +3647,26 @@ static long vnet_unix_map_bind(int fd, const ulexec_port_map_t *map, uint16_t po
     if (nfd < 0) {
         return nfd;
     }
+    uint64_t cookie = vnet_sock_cookie((int)nfd);
+    int slot = cookie == 0U ? -1 : vnet_unix_pending_add(fd, cookie, port, (uint16_t)(map - g_state.port_maps));
+    if (slot < 0) {
+        raw_syscall(U_NR_close, nfd, 0, 0, 0, 0, 0);
+        return -105L; /* ENOBUFS */
+    }
     long r = raw_syscall(U_NR_dup3, nfd, fd,
                          (fdf >= 0 && (fdf & U_FD_CLOEXEC)) ? (long)U_O_CLOEXEC : 0L, 0, 0, 0);
     raw_syscall(U_NR_close, nfd, 0, 0, 0, 0, 0);
     if (r != (long)fd) {
+        __atomic_store_n(&g_unix_pending[slot].fd1, 0, __ATOMIC_RELEASE);
         return r < 0 ? r : -9L /* EBADF */;
     }
-    if (vnet_unix_pending_add(fd, port, (uint16_t)(map - g_state.port_maps))) {
-        return 0;
-    }
-    return vnet_unix_bind_at(fd, path);
+    return 0;
 }
 
 /* listen() on a pending -p socket: create its file, then listen. Returns 1 and
- * sets *ret when fd was pending, else 0 (a plain listen). */
+ * sets *ret when fd was pending, else 0 (a plain listen). The entry stays
+ * until the file is bound, so a failed listen() fails the same way again
+ * instead of listening on an unbound (autobound) socket. */
 int vnet_unix_map_listen(int fd, long backlog, long *ret) {
     if (!vnet_has_unix_maps()) {
         return 0;
@@ -3675,10 +3679,8 @@ int vnet_unix_map_listen(int fd, long backlog, long *ret) {
     vnet_unix_map_path(&g_state.port_maps[g_unix_pending[i].rule], g_unix_pending[i].port, path);
     long r = vnet_unix_bind_at(fd, path);
     if (r == 0) {
-        r = raw_syscall(U_NR_listen, fd, backlog, 0, 0, 0, 0);
-    }
-    if (r == 0 || r == -98L) {
         __atomic_store_n(&g_unix_pending[i].fd1, 0, __ATOMIC_RELEASE);
+        r = raw_syscall(U_NR_listen, fd, backlog, 0, 0, 0, 0);
     }
     *ret = r;
     return 1;
