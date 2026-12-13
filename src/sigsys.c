@@ -12479,7 +12479,9 @@ static void sigsys_handler(int sig, void *info, void *uctx) {
 
     case U_NR_listen:
         sigsys_maybe_persist_self_vcred();
-        ret = raw_syscall(U_NR_listen, a0, a1, 0, 0, 0, 0);
+        if (!vnet_unix_map_listen((int)a0, a1, &ret)) {
+            ret = raw_syscall(U_NR_listen, a0, a1, 0, 0, 0, 0);
+        }
         if (ret == 0 && (g_state.cfg.flags & ULEXEC_FLAG_NET_REMAP)) {
             vnet_on_listen((int)a0);
         }

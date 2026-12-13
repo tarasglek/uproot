@@ -2000,6 +2000,7 @@ void vnet_on_rename_shadow(const char *old_host, const char *old_vpath,
 void vnet_on_exchange_shadow(const char *host_a, const char *vpath_a,
                              const char *host_b, const char *vpath_b);
 void vnet_on_listen(int fd);
+int  vnet_unix_map_listen(int fd, long backlog, long *ret);
 void vnet_on_getsockopt_v6only(int fd, long optval, long optlen_ptr);
 void vnet_on_setsockopt_v6only(int fd, long optval, long optlen);
 long vnet_setsockopt(int fd, int level, int optname, long optval, int optlen);

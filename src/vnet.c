@@ -3450,6 +3450,69 @@ static int vnet_has_unix_maps(void) {
     return 0;
 }
 
+/* -p sockets bound by the guest but not listening yet. The guest's fd holds an
+ * unbound AF_UNIX socket; its port waits here, and listen() creates the file,
+ * so the path exists only while something accepts on it (a supervisor can
+ * treat its appearance as ready). An entry is matched by fd and socket cookie,
+ * so a closed and reused fd never picks up a stale one. */
+#define U_VNET_UNIX_PENDING 32U
+static struct {
+    int      fd1;    /* fd + 1; 0 = free */
+    uint64_t cookie;
+    uint16_t port;
+    uint16_t rule;   /* index into g_state.port_maps */
+} g_unix_pending[U_VNET_UNIX_PENDING];
+
+static uint64_t vnet_sock_cookie(int fd) {
+    uint64_t cookie = 0U;
+    uint32_t cl = (uint32_t)sizeof(cookie);
+    if (raw_syscall(U_NR_getsockopt, fd, U_SOL_SOCKET, U_SO_COOKIE,
+                    (long)(uintptr_t)&cookie, (long)(uintptr_t)&cl, 0) != 0) {
+        return 0U;
+    }
+    return cookie;
+}
+
+/* Slot of fd's pending entry, or -1. */
+static int vnet_unix_pending_find(int fd) {
+    uint64_t cookie = 0U;
+    for (uint32_t i = 0U; i < U_VNET_UNIX_PENDING; i++) {
+        if (__atomic_load_n(&g_unix_pending[i].fd1, __ATOMIC_ACQUIRE) == fd + 1) {
+            if (cookie == 0U) {
+                cookie = vnet_sock_cookie(fd);
+            }
+            if (cookie != 0U && g_unix_pending[i].cookie == cookie) {
+                return (int)i;
+            }
+        }
+    }
+    return -1;
+}
+
+/* Record fd as bound to port under rule; 0 if the table is full. Entries whose
+ * fd no longer holds the recorded socket are reused. */
+static int vnet_unix_pending_add(int fd, uint16_t port, uint16_t rule) {
+    uint64_t cookie = vnet_sock_cookie(fd);
+    if (cookie == 0U) {
+        return 0;
+    }
+    for (uint32_t i = 0U; i < U_VNET_UNIX_PENDING; i++) {
+        int cur = __atomic_load_n(&g_unix_pending[i].fd1, __ATOMIC_ACQUIRE);
+        if (cur != 0 && cur != fd + 1 && vnet_sock_cookie(cur - 1) == g_unix_pending[i].cookie) {
+            continue; /* live entry of another fd */
+        }
+        if (__atomic_compare_exchange_n(&g_unix_pending[i].fd1, &cur, -1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            g_unix_pending[i].cookie = cookie;
+            g_unix_pending[i].port   = port;
+            g_unix_pending[i].rule   = rule;
+            __atomic_store_n(&g_unix_pending[i].fd1, fd + 1, __ATOMIC_RELEASE);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* If fd's raw local address is a mapped Unix path, return its guest port, else 0. */
 static uint16_t vnet_unix_map_port_of_fd(int fd) {
     if (!vnet_has_unix_maps()) {
@@ -3459,7 +3522,14 @@ static uint16_t vnet_unix_map_port_of_fd(int fd) {
     uint32_t sl = (uint32_t)sizeof(sun);
     u_memset(&sun, 0, sizeof(sun));
     if (raw_syscall(U_NR_getsockname, fd, (long)(uintptr_t)&sun, (long)(uintptr_t)&sl, 0, 0, 0) != 0 ||
-        sun.sun_family != (uint16_t)U_AF_UNIX || sl <= 3U || sun.sun_path[0] != '/') {
+        sun.sun_family != (uint16_t)U_AF_UNIX) {
+        return 0U;
+    }
+    if (sl <= 2U) { /* unbound: bound by the guest, file created at listen() */
+        int i = vnet_unix_pending_find(fd);
+        return i < 0 ? 0U : g_unix_pending[i].port;
+    }
+    if (sl <= 3U || sun.sun_path[0] != '/') {
         return 0U;
     }
     sun.sun_path[sizeof(sun.sun_path) - 1U] = '\0';
@@ -3524,20 +3594,50 @@ static uint16_t vnet_unix_peer_port(int fd) {
     return (uint16_t)(U_VNET_UNIX_PEER_BASE + (uint32_t)(cookie % 28232U));
 }
 
-/* Replace the unbound TCP socket `fd` with a bound AF_UNIX socket at the rule's path
- * (map->path, or <dir><port>.sock for a directory rule).
- * A socket file already at the path is unlinked and bound over, as a closed TCP
- * port is free again: servers that close and re-bind (deno serve --watch) and
- * restarts after a crash need it. Nothing checks whether a listener still owns
- * it: one owner per path, as with a supervisor that starts one instance (a
- * second instance takes the path over and the first stops receiving
- * connections). Anything that is not a socket keeps bind failing.
- * The file is created 0600 (owner only): bind takes the mode of the socket's
- * own inode, so it is set before bind and reset to 0777 after it, leaving
- * fstat on the guest's "TCP" fd as it would be. */
+/* Bind the AF_UNIX socket ufd at path. A socket file already there is unlinked
+ * and bound over, as a closed TCP port is free again: servers that close and
+ * re-bind (deno serve --watch) and restarts after a crash need it. Nothing
+ * checks whether a listener still owns it: one owner per path, as with a
+ * supervisor that starts one instance (a second instance takes the path over
+ * and the first stops receiving connections). Anything that is not a socket
+ * keeps bind failing. The file is created 0600 (owner only): bind takes the
+ * mode of the socket's own inode, so it is set before bind and reset to 0777
+ * after it, leaving fstat on the guest's "TCP" fd as it would be. */
+static long vnet_unix_bind_at(int ufd, const char *path) {
+    u_sockaddr_un_t sun;
+    u_memset(&sun, 0, sizeof(sun));
+    sun.sun_family = (uint16_t)U_AF_UNIX;
+    size_t pl = u_strlen(path);
+    u_memcpy(sun.sun_path, path, pl);
+    long sl = (long)(2U + pl + 1U);
+    raw_syscall(U_NR_fchmod, ufd, 0600, 0, 0, 0, 0);
+    long r = raw_syscall(U_NR_bind, ufd, (long)(uintptr_t)&sun, sl, 0, 0, 0);
+    if (r == -98L /* EADDRINUSE */) {
+        struct u_stat st;
+        long sr = raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)path,
+                              (long)(uintptr_t)&st, U_AT_SYMLINK_NOFOLLOW, 0, 0);
+        if ((sr == 0 && (st.st_mode & 0170000U) == 0140000U /* S_IFSOCK */ &&
+             raw_syscall(U_NR_unlinkat, U_AT_FDCWD, (long)(uintptr_t)path, 0, 0, 0, 0) == 0) ||
+            sr == -(long)U_ENOENT) {
+            r = raw_syscall(U_NR_bind, ufd, (long)(uintptr_t)&sun, sl, 0, 0, 0);
+        }
+    }
+    raw_syscall(U_NR_fchmod, ufd, 0777, 0, 0, 0, 0);
+    return r;
+}
+
+/* Replace the unbound TCP socket `fd` with an AF_UNIX socket for the rule's
+ * path (map->path, or <dir><port>.sock for a directory rule). The socket file
+ * is created by listen() (vnet_unix_map_listen), or here when the pending
+ * table is full. A non-socket at the path fails bind with EADDRINUSE now. */
 static long vnet_unix_map_bind(int fd, const ulexec_port_map_t *map, uint16_t port) {
     char path[108];
     vnet_unix_map_path(map, port, path);
+    struct u_stat st;
+    if (raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)path, (long)(uintptr_t)&st,
+                    U_AT_SYMLINK_NOFOLLOW, 0, 0) == 0 && (st.st_mode & 0170000U) != 0140000U) {
+        return -98L; /* EADDRINUSE: not a socket, kept */
+    }
     long fl  = raw_syscall(U_NR_fcntl, fd, U_F_GETFL, 0, 0, 0, 0);
     long fdf = raw_syscall(U_NR_fcntl, fd, U_F_GETFD, 0, 0, 0, 0);
     if (fl < 0) {
@@ -3549,34 +3649,39 @@ static long vnet_unix_map_bind(int fd, const ulexec_port_map_t *map, uint16_t po
     if (nfd < 0) {
         return nfd;
     }
-    u_sockaddr_un_t sun;
-    u_memset(&sun, 0, sizeof(sun));
-    sun.sun_family = (uint16_t)U_AF_UNIX;
-    size_t pl = u_strlen(path);
-    u_memcpy(sun.sun_path, path, pl);
-    long sl = (long)(2U + pl + 1U);
-    raw_syscall(U_NR_fchmod, nfd, 0600, 0, 0, 0, 0);
-    long r = raw_syscall(U_NR_bind, nfd, (long)(uintptr_t)&sun, sl, 0, 0, 0);
-    if (r == -98L /* EADDRINUSE */) {
-        struct u_stat st;
-        long sr = raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)path,
-                              (long)(uintptr_t)&st, U_AT_SYMLINK_NOFOLLOW, 0, 0);
-        if ((sr == 0 && (st.st_mode & 0170000U) == 0140000U /* S_IFSOCK */ &&
-             raw_syscall(U_NR_unlinkat, U_AT_FDCWD, (long)(uintptr_t)path, 0, 0, 0, 0) == 0) ||
-            sr == -(long)U_ENOENT) {
-            r = raw_syscall(U_NR_bind, nfd, (long)(uintptr_t)&sun, sl, 0, 0, 0);
-        }
-    }
-    raw_syscall(U_NR_fchmod, nfd, 0777, 0, 0, 0, 0);
-    if (r == 0) {
-        r = raw_syscall(U_NR_dup3, nfd, fd,
-                        (fdf >= 0 && (fdf & U_FD_CLOEXEC)) ? (long)U_O_CLOEXEC : 0L, 0, 0, 0);
-        if (r == (long)fd) {
-            r = 0;
-        }
-    }
+    long r = raw_syscall(U_NR_dup3, nfd, fd,
+                         (fdf >= 0 && (fdf & U_FD_CLOEXEC)) ? (long)U_O_CLOEXEC : 0L, 0, 0, 0);
     raw_syscall(U_NR_close, nfd, 0, 0, 0, 0, 0);
-    return r;
+    if (r != (long)fd) {
+        return r < 0 ? r : -9L /* EBADF */;
+    }
+    if (vnet_unix_pending_add(fd, port, (uint16_t)(map - g_state.port_maps))) {
+        return 0;
+    }
+    return vnet_unix_bind_at(fd, path);
+}
+
+/* listen() on a pending -p socket: create its file, then listen. Returns 1 and
+ * sets *ret when fd was pending, else 0 (a plain listen). */
+int vnet_unix_map_listen(int fd, long backlog, long *ret) {
+    if (!vnet_has_unix_maps()) {
+        return 0;
+    }
+    int i = vnet_unix_pending_find(fd);
+    if (i < 0) {
+        return 0;
+    }
+    char path[108];
+    vnet_unix_map_path(&g_state.port_maps[g_unix_pending[i].rule], g_unix_pending[i].port, path);
+    long r = vnet_unix_bind_at(fd, path);
+    if (r == 0) {
+        r = raw_syscall(U_NR_listen, fd, backlog, 0, 0, 0, 0);
+    }
+    if (r == 0 || r == -98L) {
+        __atomic_store_n(&g_unix_pending[i].fd1, 0, __ATOMIC_RELEASE);
+    }
+    *ret = r;
+    return 1;
 }
 
 long vnet_setsockopt(int fd, int level, int optname, long optval, int optlen) {
