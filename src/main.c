@@ -643,6 +643,8 @@ static void uproot_print_help(void) {
         "  -L, --ashmem-memfd             Accepted for PRoot CLI compatibility\n"
         "  -p, --port[=<in>:<out>]        Remap privileged ports (<1024) or map <in> -> <out>\n"
         "  -p <in>:/abs/path.sock         Serve guest IPv4 TCP binds on <in> via a host Unix socket\n"
+        "  -p <in>:/abs/dir/              ... via <dir><in>.sock\n"
+        "  -p '*:/abs/dir/'               Serve every guest IPv4 TCP bind on port N via <dir>N.sock\n"
         "      --port-offset=<N>          Offset for privileged ports <1024 (default: 10000)\n"
         "  -n, --netcoop                  Enable privileged-port remapping (PRoot compat)\n"
         "      --no-host-abstract         Disable fallback to host abstract AF_UNIX sockets\n"
@@ -2209,7 +2211,13 @@ static void uproot_parse_uts_env(const char *val) {
 /* Longest accepted Unix-socket path (sun_path is 108 bytes incl. NUL). */
 #define ULEXEC_PORT_PATH_MAX 107U
 
+/* Longest directory for a -p ...:/dir/ rule: room for "65535.sock". */
+#define ULEXEC_PORT_DIR_MAX (ULEXEC_PORT_PATH_MAX - 10U)
+
 static int uproot_is_port_spec(const char *s) {
+    if (s && s[0] == '*' && s[1] == ':' && s[2] == '/') {
+        return 1; /* *:/abs/dir/; validated by uproot_parse_port_map_spec */
+    }
     if (!s || *s < '0' || *s > '9') {
         return 0;
     }
@@ -2237,10 +2245,13 @@ static int uproot_is_port_spec(const char *s) {
  * conflict. An empty path means a numeric <guest>:<host> remap. */
 static int uproot_add_port_map(uint16_t guest_port, uint16_t host_port, const char *path) {
     int is_unix = (path && path[0] != '\0') ? 1 : 0;
-    if (guest_port == 0U || (!is_unix && host_port == 0U)) {
+    size_t plen = is_unix ? u_strlen(path) : 0U;
+    int is_dir = (is_unix && path[plen - 1U] == '/') ? 1 : 0;
+    /* guest_port 0 is the wildcard and needs a directory to name each port. */
+    if ((guest_port == 0U && !is_dir) || (!is_unix && host_port == 0U)) {
         return -1;
     }
-    if (is_unix && u_strlen(path) > ULEXEC_PORT_PATH_MAX) {
+    if (plen > (is_dir ? ULEXEC_PORT_DIR_MAX : ULEXEC_PORT_PATH_MAX)) {
         return -1;
     }
     for (uint32_t i = 0U; i < g_state.port_map_count && i < ULEXEC_MAX_PORT_MAPS; i++) {
@@ -2279,6 +2290,8 @@ static void uproot_parse_port_map_spec(const char *spec) {
     uint32_t gp = 0U, hp = 0U;
     const char *path = NULL;
     const char *p = spec;
+    int wildcard = (*p == '*') ? 1 : 0;
+    p += wildcard;
     while (*p >= '0' && *p <= '9') {
         gp = gp * 10U + (uint32_t)(*p - '0');
         if (gp > 65535U) u_die("uproot: port out of range (1..65535)\n", 1);
@@ -2287,8 +2300,12 @@ static void uproot_parse_port_map_spec(const char *spec) {
     p++; /* skip ':' */
     if (*p == '/') {
         path = p;
-        if (u_strlen(path) > ULEXEC_PORT_PATH_MAX) {
-            u_die("uproot: -p socket path too long (max 107 bytes)\n", 1);
+        size_t plen = u_strlen(path);
+        if (path[plen - 1U] == '/' ? plen > ULEXEC_PORT_DIR_MAX : plen > ULEXEC_PORT_PATH_MAX) {
+            u_die("uproot: -p socket path too long (max 107 bytes, 97 for a directory)\n", 1);
+        }
+        if (wildcard && path[plen - 1U] != '/') {
+            u_die("uproot: -p '*:...' needs a directory ending in '/'\n", 1);
         }
         for (const char *c = path; *c != '\0'; c++) {
             if (*c == ',') {
@@ -2302,7 +2319,7 @@ static void uproot_parse_port_map_spec(const char *spec) {
             p++;
         }
     }
-    if (gp == 0U || (!path && hp == 0U)) {
+    if ((gp == 0U && !wildcard) || (!path && hp == 0U)) {
         u_die("uproot: port out of range (1..65535)\n", 1);
     }
     int r = uproot_add_port_map((uint16_t)gp, (uint16_t)hp, path);
@@ -2357,7 +2374,7 @@ static void uproot_parse_port_map_env(const char *val) {
                 p++;
             }
         }
-        if (gp >= 1U && gp <= 65535U && hp >= 1U && hp <= 65535U) {
+        if (gp <= 65535U && hp >= 1U && hp <= 65535U) { /* gp 0: wildcard, checked on add */
             (void)uproot_add_port_map((uint16_t)gp, (uint16_t)hp, path);
         }
         if (*p == ',') {

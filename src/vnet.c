@@ -3399,17 +3399,42 @@ static __attribute__((noinline)) long vnet_icmp_try_recvmsg(
 #define U_TCP_NODELAY        1L
 #define U_VNET_UNIX_PEER_BASE 32768U
 
+/* Unix rule for a guest bind on port: an exact rule wins over the '*' rule
+ * (guest_port 0, a directory). Port 0 (kernel-chosen) is never mapped. */
 static const ulexec_port_map_t *vnet_unix_map_for_port(uint16_t port) {
     uint32_t np = g_state.port_map_count;
     if (np > ULEXEC_MAX_PORT_MAPS) {
         np = ULEXEC_MAX_PORT_MAPS;
     }
-    for (uint32_t i = 0U; i < np; i++) {
-        if (g_state.port_maps[i].path[0] != '\0' && g_state.port_maps[i].guest_port == port) {
+    const ulexec_port_map_t *any = NULL;
+    for (uint32_t i = 0U; i < np && port != 0U; i++) {
+        if (g_state.port_maps[i].path[0] == '\0') {
+            continue;
+        }
+        if (g_state.port_maps[i].guest_port == port) {
             return &g_state.port_maps[i];
         }
+        if (g_state.port_maps[i].guest_port == 0U) {
+            any = &g_state.port_maps[i];
+        }
     }
-    return NULL;
+    return any;
+}
+
+static int vnet_unix_map_is_dir(const ulexec_port_map_t *m) {
+    size_t n = u_strlen(m->path);
+    return n > 0U && m->path[n - 1U] == '/';
+}
+
+/* Socket path for a guest port under rule m: the path itself, or <dir><port>.sock. */
+static void vnet_unix_map_path(const ulexec_port_map_t *m, uint16_t port, char out[108]) {
+    u_strcpy_safe(out, 108, m->path);
+    if (vnet_unix_map_is_dir(m)) {
+        size_t n = u_strlen(out);
+        u_fmt_uint(port, out + n, 108 - n);
+        n += u_strlen(out + n);
+        u_strcpy_safe(out + n, 108 - n, ".sock");
+    }
 }
 
 static int vnet_has_unix_maps(void) {
@@ -3443,9 +3468,29 @@ static uint16_t vnet_unix_map_port_of_fd(int fd) {
         np = ULEXEC_MAX_PORT_MAPS;
     }
     for (uint32_t i = 0U; i < np; i++) {
-        if (g_state.port_maps[i].path[0] != '\0' &&
-            u_strcmp(g_state.port_maps[i].path, sun.sun_path) == 0) {
-            return g_state.port_maps[i].guest_port;
+        const ulexec_port_map_t *m = &g_state.port_maps[i];
+        if (m->path[0] == '\0') {
+            continue;
+        }
+        if (!vnet_unix_map_is_dir(m)) {
+            if (u_strcmp(m->path, sun.sun_path) == 0) {
+                return m->guest_port;
+            }
+            continue;
+        }
+        /* <dir><port>.sock: the port is in the name. */
+        size_t dl = u_strlen(m->path);
+        if (u_strncmp(m->path, sun.sun_path, dl) != 0) {
+            continue;
+        }
+        const char *q = sun.sun_path + dl;
+        uint32_t port = 0U;
+        while (*q >= '0' && *q <= '9' && port <= 65535U) {
+            port = port * 10U + (uint32_t)(*q++ - '0');
+        }
+        if (q != sun.sun_path + dl && port >= 1U && port <= 65535U &&
+            u_strcmp(q, ".sock") == 0 && (m->guest_port == 0U || m->guest_port == port)) {
+            return (uint16_t)port;
         }
     }
     return 0U;
@@ -3479,7 +3524,8 @@ static uint16_t vnet_unix_peer_port(int fd) {
     return (uint16_t)(U_VNET_UNIX_PEER_BASE + (uint32_t)(cookie % 28232U));
 }
 
-/* Replace the unbound TCP socket `fd` with a bound AF_UNIX socket at map->path.
+/* Replace the unbound TCP socket `fd` with a bound AF_UNIX socket at the rule's path
+ * (map->path, or <dir><port>.sock for a directory rule).
  * A socket file already at the path is unlinked and bound over, as a closed TCP
  * port is free again: servers that close and re-bind (deno serve --watch) and
  * restarts after a crash need it. Nothing checks whether a listener still owns
@@ -3489,7 +3535,9 @@ static uint16_t vnet_unix_peer_port(int fd) {
  * The file is created 0600 (owner only): bind takes the mode of the socket's
  * own inode, so it is set before bind and reset to 0777 after it, leaving
  * fstat on the guest's "TCP" fd as it would be. */
-static long vnet_unix_map_bind(int fd, const ulexec_port_map_t *map) {
+static long vnet_unix_map_bind(int fd, const ulexec_port_map_t *map, uint16_t port) {
+    char path[108];
+    vnet_unix_map_path(map, port, path);
     long fl  = raw_syscall(U_NR_fcntl, fd, U_F_GETFL, 0, 0, 0, 0);
     long fdf = raw_syscall(U_NR_fcntl, fd, U_F_GETFD, 0, 0, 0, 0);
     if (fl < 0) {
@@ -3504,17 +3552,17 @@ static long vnet_unix_map_bind(int fd, const ulexec_port_map_t *map) {
     u_sockaddr_un_t sun;
     u_memset(&sun, 0, sizeof(sun));
     sun.sun_family = (uint16_t)U_AF_UNIX;
-    size_t pl = u_strlen(map->path);
-    u_memcpy(sun.sun_path, map->path, pl);
+    size_t pl = u_strlen(path);
+    u_memcpy(sun.sun_path, path, pl);
     long sl = (long)(2U + pl + 1U);
     raw_syscall(U_NR_fchmod, nfd, 0600, 0, 0, 0, 0);
     long r = raw_syscall(U_NR_bind, nfd, (long)(uintptr_t)&sun, sl, 0, 0, 0);
     if (r == -98L /* EADDRINUSE */) {
         struct u_stat st;
-        long sr = raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)map->path,
+        long sr = raw_syscall(U_NR_newfstatat, U_AT_FDCWD, (long)(uintptr_t)path,
                               (long)(uintptr_t)&st, U_AT_SYMLINK_NOFOLLOW, 0, 0);
         if ((sr == 0 && (st.st_mode & 0170000U) == 0140000U /* S_IFSOCK */ &&
-             raw_syscall(U_NR_unlinkat, U_AT_FDCWD, (long)(uintptr_t)map->path, 0, 0, 0, 0) == 0) ||
+             raw_syscall(U_NR_unlinkat, U_AT_FDCWD, (long)(uintptr_t)path, 0, 0, 0, 0) == 0) ||
             sr == -(long)U_ENOENT) {
             r = raw_syscall(U_NR_bind, nfd, (long)(uintptr_t)&sun, sl, 0, 0, 0);
         }
@@ -4298,7 +4346,7 @@ long vnet_bind(int fd, long addr, long addrlen) {
             raw_syscall(U_NR_getsockopt, fd, U_SOL_SOCKET, U_SO_DOMAIN,
                         (long)(uintptr_t)&dom, (long)(uintptr_t)&dl, 0) == 0 &&
             dom == (int)U_AF_INET) {
-            return vnet_unix_map_bind(fd, um);
+            return vnet_unix_map_bind(fd, um, vnet_bswap16(req.sin_port));
         }
     }
 
